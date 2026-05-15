@@ -1,0 +1,57 @@
+## Build results
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Bb]in/
+[Oo]bj/
+[Oo]ut/
+bld/
+[Ll]og/
+[Ll]ogs/
+
+## NuGet packages
+packages/
+*.nupkg
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+
+## Visual Studio
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.userprefs
+
+## Rider / JetBrains
+.idea/
+*.sln.DotSettings.user
+
+## Build artifacts
+*.pdb
+*.cache
+*.ilk
+*.log
+*.obj
+*.dll
+*.exe
+*.lib
+*.exp
+*.idb
+*.tlog
+*.lastbuildstate
+
+## Test results
+TestResults/
+[Tt]est[Rr]esult*/
+
+## OS generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+## WeChatSync specific
+WeChatSyncData/
+UpgradeLog.htm

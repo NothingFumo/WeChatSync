@@ -55,3 +55,6 @@ Desktop.ini
 ## WeChatSync specific
 WeChatSyncData/
 UpgradeLog.htm
+
+## Native runtime library
+!resources/WCDB.dll

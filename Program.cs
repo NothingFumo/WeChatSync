@@ -1,0 +1,319 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
+
+namespace WeChatSync
+{
+    static class Program
+    {
+        [DllImport("kernel32.dll")]
+        static extern bool AttachConsole(int dwProcessId);
+
+        [DllImport("kernel32.dll")]
+        static extern bool AllocConsole();
+
+        /// <summary>
+        /// 应用程序的主入口点。
+        /// </summary>
+        [MTAThread]
+        static void Main(string[] args)
+        {
+            // 控制台模式用于调试和测试发布包；常规运行仍保持无窗口后台程序形态。
+            bool isConsoleMode = args.Any(arg => arg.ToLower() == "--console");
+
+            if (isConsoleMode)
+            {
+                if (AttachConsole(-1) || AllocConsole())
+                {
+                    var sw = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+                    Console.SetOut(sw);
+                    Console.SetError(sw);
+                }
+            }
+            try
+            {
+                // 先清理旧实例，再提权和注册自启动，避免多个后台同步进程同时监听/上传同一批文件。
+                KillExistingInstances();
+
+                checkAdminPermission("/setting");
+                SetAutoStart(true);
+
+                // 文件同步先启动；数据库/图片 key 任务以当前账号为门控，补齐后行级读取会自然恢复。
+                var syncConfig = SyncConfig.FromEnvironment();
+                ImageKeyService imageKeyService = new ImageKeyService();
+                var databaseKeyProvider = new InMemoryDatabaseKeyProvider();
+                var accountKeyStatusStore = new AccountKeyStatusStore();
+                var currentAccountService = new WeChatCurrentAccountService();
+                BackupSyncService syncService = CreateBackupSyncService(syncConfig, databaseKeyProvider);
+                syncService.Start();
+
+
+                Task.Run(async () => await RunCurrentAccountImageKeyLoop(
+                    imageKeyService,
+                    syncConfig,
+                    accountKeyStatusStore,
+                    currentAccountService));
+
+
+                if (isConsoleMode)
+                {
+                    Console.Out.Flush();
+                    new AutoResetEvent(false).WaitOne();
+                }
+                else
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    Application.Run();
+                }
+            }
+            catch (Exception ex)
+            {
+            }
+        }
+
+        /// <summary>
+        /// 检查并停止已经在运行的程序实例
+        /// </summary>
+        private static void KillExistingInstances()
+        {
+            try
+            {
+                Process currentProcess = Process.GetCurrentProcess();
+                Process[] processes = Process.GetProcessesByName(currentProcess.ProcessName);
+
+                foreach (Process process in processes)
+                {
+                    // 确保不是当前进程
+                    if (process.Id != currentProcess.Id)
+                    {
+                        try
+                        {
+                            // 如果是从相同的可执行文件路径启动的，则停止它
+                            // 注意：在某些权限受限的情况下访问 MainModule 可能会失败
+                            if (process.MainModule.FileName == currentProcess.MainModule.FileName)
+                            {
+                                process.Kill();
+                                process.WaitForExit(3000);
+                            }
+                        }
+                        catch
+                        {
+                            // 即使无法通过路径匹配，如果是同名进程也考虑停止（可选）
+                            // 这里保守一点，只停止路径一致的
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+            }
+        }
+
+        /// <summary>
+        /// 设置或取消开机自启动
+        /// </summary>
+        /// <param name="enable">是否启用</param>
+        private static void SetAutoStart(bool enable)
+        {
+            const string RUN_LOCATION = @"Software\Microsoft\Windows\CurrentVersion\Run";
+            const string KEY_NAME = "WeChatSync";
+
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RUN_LOCATION, true))
+            {
+                if (key == null) return;
+
+                if (enable)
+                {
+                    string currentValue = key.GetValue(KEY_NAME) as string;
+                    if (currentValue != Application.ExecutablePath)
+                    {
+                        key.SetValue(KEY_NAME, Application.ExecutablePath);
+                    }
+                }
+                else
+                {
+                    key.DeleteValue(KEY_NAME, false);
+                }
+            }
+        }
+
+        private static BackupSyncService CreateBackupSyncService(
+            SyncConfig config,
+            IDatabaseKeyProvider databaseKeyProvider)
+        {
+            // 将同步依赖集中在这里组装，便于测试分别覆盖 planner、queue、checkpoint 等小组件。
+            var uploadClient = new HttpUploadClient(config.ServerBaseUrl, config.UploadTimeout);
+            var uploadQueue = new UploadQueue(uploadClient, config.RetryDelay);
+            var databaseSyncQueue = new DatabaseSyncQueue(
+                uploadClient,
+                config.RetryDelay,
+                new WcdbDatabaseRowReader(databaseKeyProvider),
+                new DatabaseRowCursorStore(config.DatabaseRowCursorPath),
+                config.DatabaseRowBatchSize);
+            return new BackupSyncService(
+                config,
+                new AccountDiscoveryService(),
+                new SyncCheckpointStore(config.CheckpointPath),
+                new FileSyncPlanner(),
+                uploadQueue,
+                databaseSyncQueue,
+        }
+
+
+        private static string GetImageKeyAccountId(XorKeyInfo info)
+        {
+            if (info == null) return "unknown";
+            if (!string.IsNullOrWhiteSpace(info.AccountId)) return info.AccountId;
+            var accountId = ImageKeyService.ResolveAccountId(info.CacheDir);
+            return string.IsNullOrWhiteSpace(accountId) ? "unknown:" + (info.CacheDir ?? string.Empty).ToLowerInvariant() : accountId;
+        }
+
+        private static async Task RunCurrentAccountImageKeyLoop(
+            ImageKeyService imageKeyService,
+            SyncConfig config,
+            AccountKeyStatusStore keyStatusStore,
+            WeChatCurrentAccountService currentAccountService)
+        {
+            await Task.Delay(TimeSpan.FromMinutes(1));
+
+            // activeXorPaths 只保留已找到 XOR 样本但尚未验证 AES key 的当前账号路径。
+            var activeXorPaths = new Dictionary<string, XorKeyInfo>(StringComparer.OrdinalIgnoreCase);
+            var processedAesPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            while (true)
+            {
+                var currentXorInfos = await CurrentAccountKeyGate.DiscoverPendingImageXorInfosAsync(
+                    imageKeyService,
+                    config,
+                    keyStatusStore,
+                    currentAccountService,
+
+                foreach (var info in currentXorInfos)
+                {
+                    var accountId = GetImageKeyAccountId(info);
+                    if (keyStatusStore.HasImageKey(accountId)) continue;
+                    if (!activeXorPaths.ContainsKey(info.CacheDir))
+                    {
+                        activeXorPaths[info.CacheDir] = info;
+                    }
+                }
+
+                if (activeXorPaths.Count == 0)
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(5));
+                    continue;
+                }
+
+                await Task.Delay(TimeSpan.FromMinutes(1));
+                foreach (var entry in activeXorPaths.ToList())
+                {
+                    string cacheDir = entry.Key;
+                    XorKeyInfo xorInfo = entry.Value;
+                    var accountId = GetImageKeyAccountId(xorInfo);
+                    if (keyStatusStore.HasImageKey(accountId))
+                    {
+                        activeXorPaths.Remove(cacheDir);
+                        processedAesPaths.Add(cacheDir);
+                        continue;
+                    }
+
+                    if (processedAesPaths.Contains(cacheDir)) continue;
+
+                    // AES key 来自已授权的图片密钥服务；成功后只标记账号完成，不在本地持久化原始 key。
+                    string aesKey = await imageKeyService.GetAesKeyAsync(xorInfo.Ciphertext);
+
+                    if (!string.IsNullOrEmpty(aesKey))
+                    {
+                        string fullKey = aesKey.Length >= 16 ? aesKey.Substring(0, 16) : aesKey;
+                        processedAesPaths.Add(cacheDir);
+                        activeXorPaths.Remove(cacheDir);
+                        keyStatusStore.MarkImageKey(accountId);
+                    }
+                    else
+                    {
+                    }
+                }
+
+                if (activeXorPaths.Count == 0 && currentXorInfos.Count == 0)
+                {
+                }
+                else
+                {
+                }
+
+                await Task.Delay(TimeSpan.FromMinutes(5));
+            }
+        }
+
+        /// <summary>
+        /// 判断自身是否为管理员权限
+        /// </summary>
+        /// <returns>是否为管理员权限</returns>
+        public static bool isAdminPermission()
+        {
+            //获得当前登录的Windows用户标示
+            System.Security.Principal.WindowsIdentity identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            System.Security.Principal.WindowsPrincipal principal =
+                new System.Security.Principal.WindowsPrincipal(identity);
+            //判断当前登录用户是否为管理员
+            if (principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+            {
+                //如果是管理员
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 检查自身是否为管理员权限，并尝试索取
+        /// </summary>
+        /// <returns></returns>
+        public static bool checkAdminPermission(string command = "")
+        {
+            if (!isAdminPermission())
+            {
+                //创建启动对象
+                System.Diagnostics.ProcessStartInfo startInfo = new System.Diagnostics.ProcessStartInfo();
+                startInfo.UseShellExecute = true;
+                startInfo.WorkingDirectory = Environment.CurrentDirectory;
+                startInfo.FileName = Application.ExecutablePath;
+                startInfo.Arguments = command;
+                //设置启动动作,确保以管理员身份运行
+                startInfo.Verb = "runas";
+                try
+                {
+                    System.Diagnostics.Process.Start(startInfo);
+                    Environment.Exit(140);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                }
+
+                return false;
+            }
+
+            return true;
+        }
+
+
+        private static string MaskSecret(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "empty";
+            var trimmed = value.Trim();
+            if (trimmed.Length <= 8) return "len=" + trimmed.Length;
+            return trimmed.Substring(0, 4) + "..." + trimmed.Substring(trimmed.Length - 4) + ", len=" + trimmed.Length;
+        }
+
+
+    }
+}

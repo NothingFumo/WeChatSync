@@ -169,6 +169,9 @@ namespace WeChatSync
         }
 
 
+        /// <summary>
+        /// 从图片 XOR 信息中取账号维度；优先使用门控流程写入的 AccountId，兜底再从路径反推。
+        /// </summary>
         private static string GetImageKeyAccountId(XorKeyInfo info)
         {
             if (info == null) return "unknown";
@@ -177,6 +180,9 @@ namespace WeChatSync
             return string.IsNullOrWhiteSpace(accountId) ? "unknown:" + (info.CacheDir ?? string.Empty).ToLowerInvariant() : accountId;
         }
 
+        /// <summary>
+        /// 当前账号图片 key 后台循环：先找可验证 XOR 样本，再用样本密文确认 AES key，成功后按账号去重。
+        /// </summary>
         private static async Task RunCurrentAccountImageKeyLoop(
             ImageKeyService imageKeyService,
             SyncConfig config,

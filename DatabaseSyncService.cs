@@ -90,6 +90,9 @@ namespace WeChatSync
         {
         }
 
+        /// <summary>
+        /// 创建数据库同步队列；rowReader 为空时只上传文件水位，非空时先读取新增 rows 再上传。
+        /// </summary>
         public DatabaseSyncQueue(
             IDatabaseSyncClient client,
             TimeSpan retryDelay,
@@ -105,6 +108,9 @@ namespace WeChatSync
             _maxRowsPerBatch = maxRowsPerBatch > 0 ? maxRowsPerBatch : 1000;
         }
 
+        /// <summary>
+        /// 将数据库变化放入单线程队列；同一账号同一数据库在处理完成前只保留一份。
+        /// </summary>
         public bool Enqueue(DatabaseSyncItem item)
         {
             if (item == null || string.IsNullOrWhiteSpace(item.SourcePath)) return false;
@@ -121,6 +127,9 @@ namespace WeChatSync
             return true;
         }
 
+        /// <summary>
+        /// 启动队列消费任务，负责读取 rows、上传 payload、推进 cursor 和失败重试。
+        /// </summary>
         public Task StartAsync(Action<DatabaseSyncItem> onUploaded, CancellationToken cancellationToken)
         {
             return Task.Run(async () =>

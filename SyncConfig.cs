@@ -14,6 +14,7 @@ namespace WeChatSync
             // 默认路径覆盖新版微信常见的 xwechat_files 目录；老版目录由图片密钥扫描另行兜底。
             RootSearchPath = GetDefaultRootSearchPath();
             ServerBaseUrl = "http://127.0.0.1:5032";
+            ServerAuthToken = string.Empty;
             StateDirectory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "WeChatSync",
@@ -23,16 +24,19 @@ namespace WeChatSync
             UploadTimeout = TimeSpan.FromSeconds(60);
             EnableRealtimeWatch = true;
             DatabaseRowBatchSize = 1000;
+            ClientMachineId = Environment.MachineName;
         }
 
         public string RootSearchPath { get; set; }
         public string ServerBaseUrl { get; set; }
+        public string ServerAuthToken { get; set; }
         public string StateDirectory { get; set; }
         public TimeSpan FullScanInterval { get; set; }
         public TimeSpan RetryDelay { get; set; }
         public TimeSpan UploadTimeout { get; set; }
         public bool EnableRealtimeWatch { get; set; }
         public int DatabaseRowBatchSize { get; set; }
+        public string ClientMachineId { get; set; }
 
         public string CheckpointPath
         {
@@ -46,6 +50,16 @@ namespace WeChatSync
             get { return Path.Combine(StateDirectory, "database-row-cursors.txt"); }
         }
 
+        public string SecretDirectory
+        {
+            get { return Path.Combine(StateDirectory, "secrets"); }
+        }
+
+        public string SnapshotDirectory
+        {
+            get { return Path.Combine(StateDirectory, "snapshots"); }
+        }
+
         /// <summary>
         /// 从环境变量读取部署覆盖项，未设置时保持构造函数中的本地默认值。
         /// </summary>
@@ -54,13 +68,17 @@ namespace WeChatSync
             var config = new SyncConfig();
             var root = Environment.GetEnvironmentVariable("WECHATSYNC_WECHAT_ROOT");
             var server = Environment.GetEnvironmentVariable("WECHATSYNC_SERVER_URL");
+            var serverToken = Environment.GetEnvironmentVariable("WECHATSYNC_SERVER_TOKEN");
             var state = Environment.GetEnvironmentVariable("WECHATSYNC_STATE_DIR");
             var rowBatchSize = Environment.GetEnvironmentVariable("WECHATSYNC_DB_ROW_BATCH_SIZE");
+            var clientMachineId = Environment.GetEnvironmentVariable("WECHATSYNC_CLIENT_MACHINE_ID");
 
             // 只覆盖显式提供的值，未设置项继续使用安全默认值。
             if (!string.IsNullOrWhiteSpace(root)) config.RootSearchPath = root;
             if (!string.IsNullOrWhiteSpace(server)) config.ServerBaseUrl = server.TrimEnd('/');
+            if (!string.IsNullOrWhiteSpace(serverToken)) config.ServerAuthToken = serverToken.Trim();
             if (!string.IsNullOrWhiteSpace(state)) config.StateDirectory = state;
+            if (!string.IsNullOrWhiteSpace(clientMachineId)) config.ClientMachineId = clientMachineId.Trim();
             int parsedRowBatchSize;
             if (!string.IsNullOrWhiteSpace(rowBatchSize)
                 && int.TryParse(rowBatchSize, out parsedRowBatchSize)

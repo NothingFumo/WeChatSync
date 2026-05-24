@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -19,6 +21,8 @@ namespace WeChatSync
         public string SourcePath { get; set; }
         public string RelativePath { get; set; }
         public string ContentKind { get; set; }
+        public long UploadedLength { get; set; }
+        public DateTime UploadedLastWriteUtc { get; set; }
     }
 
     /// <summary>
@@ -37,6 +41,9 @@ namespace WeChatSync
         private readonly HttpClient _httpClient;
         private readonly Uri _uploadUri;
         private readonly Uri _databaseChangesUri;
+        private readonly string _clientMachineId;
+        private readonly string _snapshotDirectory;
+        private readonly string _serverAuthToken;
         private bool _disposeClient;
 
         /// <summary>
@@ -48,10 +55,38 @@ namespace WeChatSync
             _disposeClient = true;
         }
 
+        public HttpUploadClient(string serverBaseUrl, TimeSpan timeout, string clientMachineId, string snapshotDirectory)
+            : this(new HttpClient(), serverBaseUrl, timeout, clientMachineId, snapshotDirectory, string.Empty)
+        {
+            _disposeClient = true;
+        }
+
+        public HttpUploadClient(string serverBaseUrl, TimeSpan timeout, string clientMachineId, string snapshotDirectory, string serverAuthToken)
+            : this(new HttpClient(), serverBaseUrl, timeout, clientMachineId, snapshotDirectory, serverAuthToken)
+        {
+            _disposeClient = true;
+        }
+
         /// <summary>
         /// 测试可注入 HttpClient/Handler 捕获请求体，避免真实网络调用。
         /// </summary>
         public HttpUploadClient(HttpClient httpClient, string serverBaseUrl, TimeSpan timeout)
+            : this(
+                httpClient,
+                serverBaseUrl,
+                timeout,
+                Environment.MachineName,
+                Path.Combine(Path.GetTempPath(), "WeChatSync", "snapshots"),
+                string.Empty)
+        {
+        }
+
+        public HttpUploadClient(HttpClient httpClient, string serverBaseUrl, TimeSpan timeout, string clientMachineId, string snapshotDirectory)
+            : this(httpClient, serverBaseUrl, timeout, clientMachineId, snapshotDirectory, string.Empty)
+        {
+        }
+
+        public HttpUploadClient(HttpClient httpClient, string serverBaseUrl, TimeSpan timeout, string clientMachineId, string snapshotDirectory, string serverAuthToken)
         {
             if (httpClient == null) throw new ArgumentNullException("httpClient");
             if (string.IsNullOrWhiteSpace(serverBaseUrl)) throw new ArgumentException("Server base URL is required.", "serverBaseUrl");
@@ -61,6 +96,11 @@ namespace WeChatSync
             var baseUrl = serverBaseUrl.TrimEnd('/');
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
             _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
+            _clientMachineId = string.IsNullOrWhiteSpace(clientMachineId) ? Environment.MachineName : clientMachineId.Trim();
+            _snapshotDirectory = string.IsNullOrWhiteSpace(snapshotDirectory)
+                ? Path.Combine(Path.GetTempPath(), "WeChatSync", "snapshots")
+                : snapshotDirectory;
+            _serverAuthToken = string.IsNullOrWhiteSpace(serverAuthToken) ? string.Empty : serverAuthToken.Trim();
         }
 
         public async Task<bool> UploadAsync(UploadItem item, CancellationToken cancellationToken)
@@ -68,20 +108,57 @@ namespace WeChatSync
             if (item == null) throw new ArgumentNullException("item");
             if (!File.Exists(item.SourcePath)) return false;
 
-            // 微信仍可能写入数据库或媒体文件；允许共享读，避免因为短暂占用导致整轮同步失败。
-            using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var content = new StreamContent(stream))
+            var originalFile = new FileInfo(item.SourcePath);
+            item.UploadedLength = originalFile.Length;
+            item.UploadedLastWriteUtc = originalFile.LastWriteTimeUtc;
+            var uploadPath = item.SourcePath;
+            var snapshotCreated = false;
+
+            try
             {
-                content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-
-                // header 名称是与服务端 /api/sync/files 的轻量协议，body 只承载原始文件内容。
-                content.Headers.Add("X-Account-Id", item.AccountId ?? string.Empty);
-                content.Headers.Add("X-Relative-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
-                content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
-
-                using (var response = await _httpClient.PostAsync(_uploadUri, content, cancellationToken).ConfigureAwait(false))
+                if (ShouldSnapshotBeforeUpload(item))
                 {
-                    return response.IsSuccessStatusCode;
+                    // 数据库文件可能仍被微信写入。上传前先复制一个只读快照，保证服务端收到的是同一时刻的原始字节副本，
+                    // 而不是读取过程中继续变化的文件内容；快照只在本地临时存在，不改变源数据库。
+                    uploadPath = CreateSnapshot(item, originalFile);
+                    snapshotCreated = true;
+                }
+
+                var uploadFile = new FileInfo(uploadPath);
+                var sha256 = ComputeSha256(uploadPath);
+
+                // 微信仍可能写入非数据库媒体文件；允许共享读，避免因为短暂占用导致整轮同步失败。
+                using (var stream = new FileStream(uploadPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var content = new StreamContent(stream))
+                {
+                    content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+                    // header 名称是与服务端 /api/sync/files 的轻量协议，body 只承载原始文件内容。
+                    // 不上传本机绝对路径，也不在任何 header 中携带数据库密码。
+                    content.Headers.Add("X-Account-Id", item.AccountId ?? string.Empty);
+                    content.Headers.Add("X-Client-Machine-Id", _clientMachineId);
+                    content.Headers.Add("X-Relative-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
+                    content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
+                    content.Headers.Add("X-Size", uploadFile.Length.ToString(CultureInfo.InvariantCulture));
+                    content.Headers.Add("X-Sha256", sha256);
+                    content.Headers.Add("X-Last-Write-Time-Utc", originalFile.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));
+
+                    using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
+                    {
+                        request.Content = content;
+                        ApplyAuthHeader(request);
+                        using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                        {
+                            return response.IsSuccessStatusCode;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (snapshotCreated)
+                {
+                    TryDeleteSnapshot(uploadPath);
                 }
             }
         }
@@ -90,12 +167,17 @@ namespace WeChatSync
         {
             if (item == null) throw new ArgumentNullException("item");
 
-            // 个人备份模式下，db_storage 不上传数据库文件本体；这里只发送变化水位和元数据。
+            // 行级同步只发送变化水位和 rows；原始数据库文件本体由 /api/sync/files 另一路保存。
             var json = BuildDatabaseChangesJson(item);
             using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
-            using (var response = await _httpClient.PostAsync(_databaseChangesUri, content, cancellationToken).ConfigureAwait(false))
+            using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
             {
-                return response.IsSuccessStatusCode;
+                request.Content = content;
+                ApplyAuthHeader(request);
+                using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                {
+                    return response.IsSuccessStatusCode;
+                }
             }
         }
 
@@ -135,6 +217,91 @@ namespace WeChatSync
             {
                 _httpClient.Dispose();
                 _disposeClient = false;
+            }
+        }
+
+        private static bool ShouldSnapshotBeforeUpload(UploadItem item)
+        {
+            if (item == null) return false;
+            return string.Equals(item.ContentKind, "database", StringComparison.OrdinalIgnoreCase)
+                   || FileSyncPlanner.InferContentKind(item.RelativePath) == "database";
+        }
+
+        private void ApplyAuthHeader(HttpRequestMessage request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(_serverAuthToken)) return;
+
+            // 与 WeFlow/server 的 Bearer token 中间件对齐；token 不写入日志，也不进入上传 body。
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _serverAuthToken);
+        }
+
+        private string CreateSnapshot(UploadItem item, FileInfo sourceFile)
+        {
+            if (sourceFile == null || !sourceFile.Exists) throw new FileNotFoundException("Source file does not exist.", item == null ? null : item.SourcePath);
+
+            var accountDir = Path.Combine(_snapshotDirectory, SanitizeSegment(item.AccountId ?? "default"));
+            Directory.CreateDirectory(accountDir);
+            var snapshotPath = Path.Combine(accountDir, Guid.NewGuid().ToString("N") + "_" + SanitizeSegment(Path.GetFileName(sourceFile.FullName)));
+
+            // 允许共享读写是为了在微信持有数据库写句柄时仍能复制；失败时让上传队列按现有重试策略稍后再试。
+            using (var source = new FileStream(sourceFile.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var target = new FileStream(snapshotPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                source.CopyTo(target);
+                target.Flush(true);
+            }
+
+            return snapshotPath;
+        }
+
+        private static string ComputeSha256(string path)
+        {
+            // sha256 是服务端确认“原样保存”的边界：服务端会对落盘内容重新计算，不匹配则拒绝并删除临时文件。
+            using (var sha = SHA256.Create())
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                var bytes = sha.ComputeHash(stream);
+                var builder = new StringBuilder(bytes.Length * 2);
+                foreach (var b in bytes)
+                {
+                    builder.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+                }
+
+                return builder.ToString();
+            }
+        }
+
+        private static string SanitizeSegment(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "unknown";
+            var builder = new StringBuilder(value.Length);
+            foreach (var ch in value)
+            {
+                if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.')
+                {
+                    builder.Append(ch);
+                }
+                else
+                {
+                    builder.Append('_');
+                }
+            }
+
+            return builder.ToString();
+        }
+
+        private static void TryDeleteSnapshot(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+                // 临时快照删除失败不影响上传结果；后续周期性清理可按 StateDirectory/snapshots 处理。
             }
         }
     }

@@ -33,7 +33,6 @@ namespace WeChatSync
 
             // 服务端不应看到本机绝对路径，因此只上传账号目录内的相对路径。
             var relativePath = GetRelativePath(account.DirectoryPath, filePath);
-            if (IsUnderDbStorage(relativePath)) return null;
 
             return new UploadItem
             {

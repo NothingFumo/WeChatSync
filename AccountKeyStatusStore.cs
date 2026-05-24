@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace WeChatSync
 {
     /// <summary>
-    /// 只保存本次运行内的账号 key 完成状态，避免把原始密钥写入磁盘。
+    /// 只保存本次运行内的账号 key 完成状态，原始密钥由 DPAPI secret store 单独保护。
     /// </summary>
     public sealed class AccountKeyStatusStore
     {
@@ -40,8 +40,8 @@ namespace WeChatSync
         }
 
         /// <summary>
-        /// 判断账号是否存在“已保存但验证失败”的数据库 key。该状态需要用户确认后再重新获取，
-        /// 防止后台 Hook 在密码失效时静默重复执行敏感获取流程。
+        /// 判断账号是否存在“已保存但验证失败/需要刷新”的数据库 key。
+        /// 该状态只用于诊断和日志；当前账号下一次拿到候选 key 时仍允许重新验证。
         /// </summary>
         public bool HasInvalidDatabaseKey(string accountId)
         {
@@ -53,7 +53,8 @@ namespace WeChatSync
         }
 
         /// <summary>
-        /// 标记账号本地保存的数据库 key 已失效。这里不保存原始 key，只记录账号状态。
+        /// 标记账号本地保存的数据库 key 已失效。这里不保存原始 key，只记录账号状态；
+        /// 后续当前账号扫描拿到候选 key 时会重新验证并覆盖该状态。
         /// </summary>
         public bool MarkDatabaseKeyInvalid(string accountId)
         {

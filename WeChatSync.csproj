@@ -58,6 +58,7 @@
     <Compile Include="DatabaseSecretStore.cs" />
     <Compile Include="DatabaseSyncService.cs" />
     <Compile Include="FileSyncPlanner.cs" />
+    <Compile Include="ImageSecretStore.cs" />
     <Compile Include="ImageKeyService.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="SyncCheckpointStore.cs" />

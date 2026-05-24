@@ -50,7 +50,6 @@ namespace WeChatSync
 
             if (keyStatusStore.HasInvalidDatabaseKey(currentAccount.Wxid))
             {
-                return false;
             }
 
             var probeKey = currentAccount.Wxid + "|" + key.Trim();

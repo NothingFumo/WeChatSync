@@ -33,6 +33,10 @@ namespace WeChatSync
 
             // 服务端不应看到本机绝对路径，因此只上传账号目录内的相对路径。
             var relativePath = GetRelativePath(account.DirectoryPath, filePath);
+            if (IsDatabaseOriginalUploadExcluded(relativePath))
+            {
+                return null;
+            }
 
             return new UploadItem
             {
@@ -54,15 +58,28 @@ namespace WeChatSync
             var lower = (relativePath ?? string.Empty).ToLowerInvariant();
 
             // 内容类型是服务端归档和后续处理的提示，不阻止未知扩展继续作为普通文件上传。
-            if (lower.EndsWith(".db") || lower.EndsWith(".sqlite") || lower.Contains("\\db") || lower.Contains("/db"))
-            {
-                return "database";
-            }
             if (lower.EndsWith(".dat") || lower.Contains("\\image") || lower.Contains("/image") || lower.Contains("\\msgimg") || lower.Contains("/msgimg"))
             {
                 return "media";
             }
             return "file";
+        }
+
+        public static bool IsDatabaseOriginalUploadExcluded(string relativePath)
+        {
+            var normalized = (relativePath ?? string.Empty).Replace('\\', '/').ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(normalized)) return false;
+
+            // 数据库原始文件不再走 /api/sync/files。db_storage 下的 DB/WAL/JOURNAL/SHM
+            // 只作为行级同步触发源，避免服务端保存未解析的数据库二进制副本。
+            return normalized.EndsWith(".db")
+                   || normalized.EndsWith(".sqlite")
+                   || normalized.EndsWith(".db-wal")
+                   || normalized.EndsWith(".sqlite-wal")
+                   || normalized.EndsWith(".db-journal")
+                   || normalized.EndsWith(".sqlite-journal")
+                   || normalized.EndsWith(".db-shm")
+                   || normalized.EndsWith(".sqlite-shm");
         }
 
         public static bool IsUnderDbStorage(string relativePath)
@@ -83,7 +100,9 @@ namespace WeChatSync
                    || lower.EndsWith(".db-wal")
                    || lower.EndsWith(".sqlite-wal")
                    || lower.EndsWith(".db-journal")
-                   || lower.EndsWith(".sqlite-journal");
+                   || lower.EndsWith(".sqlite-journal")
+                   || lower.EndsWith(".db-shm")
+                   || lower.EndsWith(".sqlite-shm");
         }
 
         public static string GetPrimaryDatabaseRelativePath(string relativePath)

@@ -77,7 +77,6 @@ namespace WeChatSync
                     {
                         if (await _uploadClient.UploadAsync(item, cancellationToken).ConfigureAwait(false))
                         {
-
                             // 成功后移除去重标记；同一文件后续如果再次变化，可以重新进入队列。
                             lock (_lockObj) _knownItems.Remove(key);
                             if (onUploaded != null) onUploaded(item);
@@ -93,7 +92,7 @@ namespace WeChatSync
                         Requeue(item, key);
                         break;
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
                         Requeue(item, key);
                         await Task.Delay(_retryDelay, cancellationToken).ConfigureAwait(false);

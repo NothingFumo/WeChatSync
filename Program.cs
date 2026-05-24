@@ -52,17 +52,23 @@ namespace WeChatSync
                 var databaseKeyProvider = new InMemoryDatabaseKeyProvider();
                 var accountKeyStatusStore = new AccountKeyStatusStore();
                 var databaseSecretStore = new DatabaseSecretStore(syncConfig.SecretDirectory);
+                var imageSecretStore = new ImageSecretStore(syncConfig.ImageSecretDirectory);
                 var currentAccountService = new WeChatCurrentAccountService();
                 LoadPersistedDatabaseKeys(syncConfig, databaseKeyProvider, accountKeyStatusStore, databaseSecretStore);
-                BackupSyncService syncService = CreateBackupSyncService(syncConfig, databaseKeyProvider);
+                LoadPersistedImageKeys(syncConfig, accountKeyStatusStore, imageSecretStore);
+                BackupSyncService syncService = CreateBackupSyncService(
+                    syncConfig,
+                    databaseKeyProvider,
+                    accountKeyStatusStore,
+                    databaseSecretStore);
                 syncService.Start();
-
 
                 Task.Run(async () => await RunCurrentAccountImageKeyLoop(
                     imageKeyService,
                     syncConfig,
                     accountKeyStatusStore,
-                    currentAccountService));
+                    currentAccountService,
+                    imageSecretStore));
 
 
                 if (isConsoleMode)
@@ -150,7 +156,9 @@ namespace WeChatSync
 
         private static BackupSyncService CreateBackupSyncService(
             SyncConfig config,
-            IDatabaseKeyProvider databaseKeyProvider)
+            IDatabaseKeyProvider databaseKeyProvider,
+            AccountKeyStatusStore keyStatusStore,
+            DatabaseSecretStore secretStore)
         {
             // 将同步依赖集中在这里组装，便于测试分别覆盖 planner、queue、checkpoint 等小组件。
             var uploadClient = new HttpUploadClient(
@@ -165,19 +173,20 @@ namespace WeChatSync
                 config.RetryDelay,
                 new WcdbDatabaseRowReader(databaseKeyProvider),
                 new DatabaseRowCursorStore(config.DatabaseRowCursorPath),
-                config.DatabaseRowBatchSize);
+                config.DatabaseRowBatchSize,
+                (item, error) => MarkDatabaseCredentialFailure(item, error, databaseKeyProvider, keyStatusStore, secretStore));
             return new BackupSyncService(
                 config,
                 new AccountDiscoveryService(),
                 new SyncCheckpointStore(config.CheckpointPath),
                 new FileSyncPlanner(),
                 uploadQueue,
-                databaseSyncQueue,
+                databaseSyncQueue);
         }
 
         /// <summary>
-        /// 启动时优先读取本地 DPAPI 保护的数据库 key。只要已保存 key 能通过 WCDB 打开账号数据库，
-        /// 就写入运行期 provider 并标记账号完成，后续不会再触发 native Hook 获取流程。
+        /// 启动时优先读取本地 DPAPI 保护的数据库 key。只要记录能被当前 Windows 用户解密，
+        /// 就写入运行期 provider 并标记账号完成；真实可用性由后续数据库行级同步失败时再判定。
         /// </summary>
         private static void LoadPersistedDatabaseKeys(
             SyncConfig config,
@@ -211,27 +220,78 @@ namespace WeChatSync
                 {
                     if (record != null)
                     {
-                        // DPAPI 解密失败代表保存记录不可用；这里不打印 payload 或明文，等待用户确认后再重新获取。
+                        // DPAPI 解密失败代表保存记录不可用；这里不打印 payload 或明文，并把坏记录移走，
+                        // 后续当前账号拿到新候选 key 时可以重新验证保存。
                         keyStatusStore.MarkDatabaseKeyInvalid(account.Wxid);
+                        secretStore.MarkInvalid(account.Wxid);
                     }
                     continue;
                 }
 
-                // 已保存密码也必须真实打开数据库后才能复用；失败时标记失效，避免后台静默重新获取。
-                if (WcdbDatabaseRowReader.CanOpenAccount(account, savedPassword, logger))
+                databaseKeyProvider.SetKey(account.Wxid, savedPassword);
+                keyStatusStore.MarkDatabaseKey(account.Wxid);
+                secretStore.MarkVerified(account.Wxid);
+            }
+        }
+
+        /// <summary>
+        /// 启动时加载已保存的图片 AES/XOR key。只要 DPAPI 记录可解密，就认为该账号图片 key 已完成，
+        /// 避免每次启动都重新扫描缓存文件和微信进程内存。
+        /// </summary>
+        private static void LoadPersistedImageKeys(
+            SyncConfig config,
+            AccountKeyStatusStore keyStatusStore,
+            ImageSecretStore imageSecretStore)
+        {
+            if (config == null) config = SyncConfig.FromEnvironment();
+            if (keyStatusStore == null) throw new ArgumentNullException("keyStatusStore");
+            if (imageSecretStore == null) throw new ArgumentNullException("imageSecretStore");
+
+            IList<WeChatAccount> accounts;
+            try
+            {
+                accounts = new AccountDiscoveryService().DiscoverAccounts(config.RootSearchPath);
+            }
+            catch (Exception ex)
+            {
+                return;
+            }
+
+            foreach (var account in accounts)
+            {
+                if (account == null || string.IsNullOrWhiteSpace(account.Wxid)) continue;
+
+                ImageSecretValue value;
+                ImageSecretRecord record;
+                string error;
+                if (imageSecretStore.TryLoad(account.Wxid, out value, out record, out error))
                 {
-                    databaseKeyProvider.SetKey(account.Wxid, savedPassword);
-                    keyStatusStore.MarkDatabaseKey(account.Wxid);
-                    secretStore.MarkVerified(account.Wxid);
+                    keyStatusStore.MarkImageKey(account.Wxid);
+                    imageSecretStore.MarkVerified(account.Wxid);
                 }
-                else
+                else if (record != null)
                 {
-                    keyStatusStore.MarkDatabaseKeyInvalid(account.Wxid);
-                    secretStore.MarkInvalid(account.Wxid);
+                    imageSecretStore.MarkInvalid(account.Wxid);
                 }
             }
         }
 
+        private static void MarkDatabaseCredentialFailure(
+            DatabaseSyncItem item,
+            string error,
+            IDatabaseKeyProvider databaseKeyProvider,
+            AccountKeyStatusStore keyStatusStore,
+            DatabaseSecretStore secretStore)
+        {
+            if (item == null || string.IsNullOrWhiteSpace(item.AccountId)) return;
+            if (databaseKeyProvider == null) throw new ArgumentNullException("databaseKeyProvider");
+            if (keyStatusStore == null) throw new ArgumentNullException("keyStatusStore");
+            if (secretStore == null) throw new ArgumentNullException("secretStore");
+
+            databaseKeyProvider.ClearKey(item.AccountId);
+            keyStatusStore.MarkDatabaseKeyInvalid(item.AccountId);
+            secretStore.MarkInvalid(item.AccountId);
+        }
 
         /// <summary>
         /// 从图片 XOR 信息中取账号维度；优先使用门控流程写入的 AccountId，兜底再从路径反推。
@@ -251,7 +311,8 @@ namespace WeChatSync
             ImageKeyService imageKeyService,
             SyncConfig config,
             AccountKeyStatusStore keyStatusStore,
-            WeChatCurrentAccountService currentAccountService)
+            WeChatCurrentAccountService currentAccountService,
+            ImageSecretStore imageSecretStore)
         {
             await Task.Delay(TimeSpan.FromMinutes(1));
 
@@ -264,7 +325,7 @@ namespace WeChatSync
                     imageKeyService,
                     config,
                     keyStatusStore,
-                    currentAccountService,
+                    currentAccountService);
 
                 foreach (var info in currentXorInfos)
                 {
@@ -305,6 +366,7 @@ namespace WeChatSync
                         string fullKey = aesKey.Length >= 16 ? aesKey.Substring(0, 16) : aesKey;
                         processedAesPaths.Add(cacheDir);
                         activeXorPaths.Remove(cacheDir);
+                        imageSecretStore.Save(accountId, xorInfo.XorKey, aesKey, cacheDir);
                         keyStatusStore.MarkImageKey(accountId);
                     }
                     else
@@ -383,7 +445,6 @@ namespace WeChatSync
             if (trimmed.Length <= 8) return "len=" + trimmed.Length;
             return trimmed.Substring(0, 4) + "..." + trimmed.Substring(trimmed.Length - 4) + ", len=" + trimmed.Length;
         }
-
 
     }
 }

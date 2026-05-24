@@ -44,7 +44,6 @@ namespace WeChatSync
             get { return Path.Combine(StateDirectory, "sync-checkpoint.txt"); }
         }
 
-
         public string DatabaseRowCursorPath
         {
             get { return Path.Combine(StateDirectory, "database-row-cursors.txt"); }
@@ -53,6 +52,11 @@ namespace WeChatSync
         public string SecretDirectory
         {
             get { return Path.Combine(StateDirectory, "secrets"); }
+        }
+
+        public string ImageSecretDirectory
+        {
+            get { return Path.Combine(StateDirectory, "image-secrets"); }
         }
 
         public string SnapshotDirectory
@@ -89,7 +93,6 @@ namespace WeChatSync
 
             return config;
         }
-
 
         private static string GetDefaultRootSearchPath()
         {

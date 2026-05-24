@@ -42,7 +42,6 @@ namespace WeChatSync
         private readonly Uri _uploadUri;
         private readonly Uri _databaseChangesUri;
         private readonly string _clientMachineId;
-        private readonly string _snapshotDirectory;
         private readonly string _serverAuthToken;
         private bool _disposeClient;
 
@@ -97,9 +96,6 @@ namespace WeChatSync
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
             _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
             _clientMachineId = string.IsNullOrWhiteSpace(clientMachineId) ? Environment.MachineName : clientMachineId.Trim();
-            _snapshotDirectory = string.IsNullOrWhiteSpace(snapshotDirectory)
-                ? Path.Combine(Path.GetTempPath(), "WeChatSync", "snapshots")
-                : snapshotDirectory;
             _serverAuthToken = string.IsNullOrWhiteSpace(serverAuthToken) ? string.Empty : serverAuthToken.Trim();
         }
 
@@ -111,54 +107,41 @@ namespace WeChatSync
             var originalFile = new FileInfo(item.SourcePath);
             item.UploadedLength = originalFile.Length;
             item.UploadedLastWriteUtc = originalFile.LastWriteTimeUtc;
-            var uploadPath = item.SourcePath;
-            var snapshotCreated = false;
 
-            try
+            if (ShouldSkipOriginalFileUpload(item))
             {
-                if (ShouldSnapshotBeforeUpload(item))
-                {
-                    // 数据库文件可能仍被微信写入。上传前先复制一个只读快照，保证服务端收到的是同一时刻的原始字节副本，
-                    // 而不是读取过程中继续变化的文件内容；快照只在本地临时存在，不改变源数据库。
-                    uploadPath = CreateSnapshot(item, originalFile);
-                    snapshotCreated = true;
-                }
-
-                var uploadFile = new FileInfo(uploadPath);
-                var sha256 = ComputeSha256(uploadPath);
-
-                // 微信仍可能写入非数据库媒体文件；允许共享读，避免因为短暂占用导致整轮同步失败。
-                using (var stream = new FileStream(uploadPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (var content = new StreamContent(stream))
-                {
-                    content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-
-                    // header 名称是与服务端 /api/sync/files 的轻量协议，body 只承载原始文件内容。
-                    // 不上传本机绝对路径，也不在任何 header 中携带数据库密码。
-                    content.Headers.Add("X-Account-Id", item.AccountId ?? string.Empty);
-                    content.Headers.Add("X-Client-Machine-Id", _clientMachineId);
-                    content.Headers.Add("X-Relative-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
-                    content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
-                    content.Headers.Add("X-Size", uploadFile.Length.ToString(CultureInfo.InvariantCulture));
-                    content.Headers.Add("X-Sha256", sha256);
-                    content.Headers.Add("X-Last-Write-Time-Utc", originalFile.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));
-
-                    using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
-                    {
-                        request.Content = content;
-                        ApplyAuthHeader(request);
-                        using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
-                        {
-                            return response.IsSuccessStatusCode;
-                        }
-                    }
-                }
+                // 数据库原始文件已改由行级同步协议处理。这里返回成功用于排空旧队列项，
+                // 但不会向 /api/sync/files 发送数据库二进制内容。
+                return true;
             }
-            finally
+
+            var uploadFile = new FileInfo(item.SourcePath);
+            var sha256 = ComputeSha256(item.SourcePath);
+
+            // 微信仍可能写入媒体文件；允许共享读，避免因为短暂占用导致整轮同步失败。
+            using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var content = new StreamContent(stream))
             {
-                if (snapshotCreated)
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+                // header 名称是与服务端 /api/sync/files 的轻量协议，body 只承载原始文件内容。
+                // 不上传本机绝对路径，也不在任何 header 中携带数据库密码。
+                content.Headers.Add("X-Account-Id", item.AccountId ?? string.Empty);
+                content.Headers.Add("X-Client-Machine-Id", _clientMachineId);
+                content.Headers.Add("X-Relative-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
+                content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
+                content.Headers.Add("X-Size", uploadFile.Length.ToString(CultureInfo.InvariantCulture));
+                content.Headers.Add("X-Sha256", sha256);
+                content.Headers.Add("X-Last-Write-Time-Utc", originalFile.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));
+
+                using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
                 {
-                    TryDeleteSnapshot(uploadPath);
+                    request.Content = content;
+                    ApplyAuthHeader(request);
+                    using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                    {
+                        return response.IsSuccessStatusCode;
+                    }
                 }
             }
         }
@@ -167,7 +150,7 @@ namespace WeChatSync
         {
             if (item == null) throw new ArgumentNullException("item");
 
-            // 行级同步只发送变化水位和 rows；原始数据库文件本体由 /api/sync/files 另一路保存。
+            // 行级同步只发送变化水位和 rows；原始数据库文件本体不再上传到服务端。
             var json = BuildDatabaseChangesJson(item);
             using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
             using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
@@ -326,11 +309,11 @@ namespace WeChatSync
             }
         }
 
-        private static bool ShouldSnapshotBeforeUpload(UploadItem item)
+        private static bool ShouldSkipOriginalFileUpload(UploadItem item)
         {
             if (item == null) return false;
             return string.Equals(item.ContentKind, "database", StringComparison.OrdinalIgnoreCase)
-                   || FileSyncPlanner.InferContentKind(item.RelativePath) == "database";
+                   || FileSyncPlanner.IsDatabaseOriginalUploadExcluded(item.RelativePath);
         }
 
         private void ApplyAuthHeader(HttpRequestMessage request)
@@ -339,25 +322,6 @@ namespace WeChatSync
 
             // 与 WeFlow/server 的 Bearer token 中间件对齐；token 不写入日志，也不进入上传 body。
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _serverAuthToken);
-        }
-
-        private string CreateSnapshot(UploadItem item, FileInfo sourceFile)
-        {
-            if (sourceFile == null || !sourceFile.Exists) throw new FileNotFoundException("Source file does not exist.", item == null ? null : item.SourcePath);
-
-            var accountDir = Path.Combine(_snapshotDirectory, SanitizeSegment(item.AccountId ?? "default"));
-            Directory.CreateDirectory(accountDir);
-            var snapshotPath = Path.Combine(accountDir, Guid.NewGuid().ToString("N") + "_" + SanitizeSegment(Path.GetFileName(sourceFile.FullName)));
-
-            // 允许共享读写是为了在微信持有数据库写句柄时仍能复制；失败时让上传队列按现有重试策略稍后再试。
-            using (var source = new FileStream(sourceFile.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var target = new FileStream(snapshotPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                source.CopyTo(target);
-                target.Flush(true);
-            }
-
-            return snapshotPath;
         }
 
         private static string ComputeSha256(string path)
@@ -377,38 +341,5 @@ namespace WeChatSync
             }
         }
 
-        private static string SanitizeSegment(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value)) return "unknown";
-            var builder = new StringBuilder(value.Length);
-            foreach (var ch in value)
-            {
-                if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '-' || ch == '.')
-                {
-                    builder.Append(ch);
-                }
-                else
-                {
-                    builder.Append('_');
-                }
-            }
-
-            return builder.ToString();
-        }
-
-        private static void TryDeleteSnapshot(string path)
-        {
-            try
-            {
-                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
-                {
-                    File.Delete(path);
-                }
-            }
-            catch
-            {
-                // 临时快照删除失败不影响上传结果；后续周期性清理可按 StateDirectory/snapshots 处理。
-            }
-        }
     }
 }

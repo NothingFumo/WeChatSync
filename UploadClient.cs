@@ -184,31 +184,137 @@ namespace WeChatSync
         private static string BuildDatabaseChangesJson(DatabaseSyncItem item)
         {
             var rows = new List<IDictionary<string, object>>();
+            var changesByTable = new Dictionary<string, IList<IDictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
+            var maxRowIdByTable = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             if (item.Rows != null)
             {
                 foreach (var row in item.Rows)
                 {
                     if (row == null) continue;
                     rows.Add(row.ToJsonObject());
+
+                    if (string.IsNullOrWhiteSpace(row.TableName)) continue;
+                    IList<IDictionary<string, object>> tableRows;
+                    if (!changesByTable.TryGetValue(row.TableName, out tableRows))
+                    {
+                        tableRows = new List<IDictionary<string, object>>();
+                        changesByTable[row.TableName] = tableRows;
+                    }
+                    tableRows.Add(row.ToChangeRowObject());
+
+                    long maxRowId;
+                    if (!maxRowIdByTable.TryGetValue(row.TableName, out maxRowId) || row.RowId > maxRowId)
+                    {
+                        maxRowIdByTable[row.TableName] = row.RowId;
+                    }
                 }
             }
 
-            // 与 WeFlow /api/sync/database-changes 的轻量协议保持一致：元数据和新增 rows 一起发送。
+            var changes = new List<IDictionary<string, object>>();
+            var tableNames = new List<string>(changesByTable.Keys);
+            tableNames.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (var tableName in tableNames)
+            {
+                changes.Add(new Dictionary<string, object>
+                {
+                    { "table", tableName },
+                    { "op", "upsert" },
+                    { "primaryKey", new[] { "rowid" } },
+                    { "rows", changesByTable[tableName] }
+                });
+            }
+
+            var highWatermark = BuildDatabaseHighWatermark(item, maxRowIdByTable);
+            var batchId = BuildDatabaseSyncBatchId(item, changes, highWatermark);
+
+            // 与 WeFlow /api/sync/database-changes 的逻辑同步协议保持一致：
+            // schema/changes 负责落 SQLite，rows 保留给旧服务端和诊断日志兼容。
             var payload = new Dictionary<string, object>
             {
+                { "protocolVersion", 1 },
                 { "accountId", item.AccountId ?? string.Empty },
                 { "accountDirectoryPath", item.AccountDirectoryPath ?? string.Empty },
                 { "databaseRelativePath", (item.DatabaseRelativePath ?? string.Empty).Replace('\\', '/') },
+                { "syncMode", "incremental" },
+                { "batchId", batchId },
+                { "highWatermark", highWatermark },
                 { "changeKind", item.ChangeKind ?? "changed" },
                 { "lastWriteTimeUtc", item.LastWriteUtc.ToString("o") },
                 { "size", item.Length },
                 { "rowReadStatus", item.RowReadStatus ?? string.Empty },
                 { "rowReadError", item.RowReadError ?? string.Empty },
                 { "hasMoreRows", item.HasMoreRows },
+                { "schema", item.SchemaSqls ?? new List<string>() },
+                { "changes", changes },
                 { "rows", rows }
             };
 
             return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(payload);
+        }
+
+        private static string BuildDatabaseHighWatermark(DatabaseSyncItem item, IDictionary<string, long> maxRowIdByTable)
+        {
+            var builder = new StringBuilder();
+            builder.Append("rowid");
+            if (maxRowIdByTable != null && maxRowIdByTable.Count > 0)
+            {
+                var tableNames = new List<string>(maxRowIdByTable.Keys);
+                tableNames.Sort(StringComparer.OrdinalIgnoreCase);
+                foreach (var tableName in tableNames)
+                {
+                    builder.Append('|');
+                    builder.Append((tableName ?? string.Empty).Replace("|", "%7C").Replace("=", "%3D"));
+                    builder.Append('=');
+                    builder.Append(maxRowIdByTable[tableName].ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            else
+            {
+                builder.Append("|empty=");
+                builder.Append((item == null ? 0 : item.Length).ToString(CultureInfo.InvariantCulture));
+            }
+
+            builder.Append("|mtime=");
+            builder.Append(item == null ? string.Empty : item.LastWriteUtc.ToString("o", CultureInfo.InvariantCulture));
+            var readable = builder.ToString();
+            if (readable.Length <= 200) return readable;
+            return "rowid-sha256:" + ComputeSha256Hex(readable);
+        }
+
+        private static string BuildDatabaseSyncBatchId(
+            DatabaseSyncItem item,
+            IList<IDictionary<string, object>> changes,
+            string highWatermark)
+        {
+            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+            var identity = new Dictionary<string, object>
+            {
+                { "protocolVersion", 1 },
+                { "accountId", item == null ? string.Empty : item.AccountId ?? string.Empty },
+                { "databaseRelativePath", item == null ? string.Empty : (item.DatabaseRelativePath ?? string.Empty).Replace('\\', '/') },
+                { "syncMode", "incremental" },
+                { "lastWriteTimeUtc", item == null ? string.Empty : item.LastWriteUtc.ToString("o", CultureInfo.InvariantCulture) },
+                { "size", item == null ? 0 : item.Length },
+                { "highWatermark", highWatermark ?? string.Empty },
+                { "schema", item == null ? new List<string>() : item.SchemaSqls ?? new List<string>() },
+                { "changes", changes ?? new List<IDictionary<string, object>>() }
+            };
+            var json = serializer.Serialize(identity);
+            return ComputeSha256Hex(json);
+        }
+
+        private static string ComputeSha256Hex(string value)
+        {
+            using (var sha = SHA256.Create())
+            {
+                var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(value ?? string.Empty));
+                var builder = new StringBuilder(bytes.Length * 2);
+                foreach (var b in bytes)
+                {
+                    builder.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+                }
+                return builder.ToString();
+            }
         }
 
         public void Dispose()

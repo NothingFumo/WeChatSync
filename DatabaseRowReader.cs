@@ -134,10 +134,11 @@ namespace WeChatSync
     {
         string GetKey(string accountId);
         bool HasKey(string accountId);
+        void ClearKey(string accountId);
     }
 
     /// <summary>
-    /// 运行期数据库 key 仓库。key 不落盘，重启后需要重新由授权来源补齐。
+    /// 运行期数据库 key 仓库。key 不直接落盘；启动时由 DPAPI secret store 加载，失效时会清空。
     /// </summary>
     public sealed class InMemoryDatabaseKeyProvider : IDatabaseKeyProvider
     {
@@ -169,6 +170,15 @@ namespace WeChatSync
             lock (_lockObj)
             {
                 _keysByAccountId[accountId] = key.Trim();
+            }
+        }
+
+        public void ClearKey(string accountId)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return;
+            lock (_lockObj)
+            {
+                _keysByAccountId.Remove(accountId);
             }
         }
     }
@@ -321,12 +331,6 @@ namespace WeChatSync
                 var handle = 0L;
                 try
                 {
-                    var nativeDirectory = Path.Combine(Path.GetTempPath(), "WeChatSync", "native", "x64", "wcdb");
-                    if (protectionCode != 0)
-                    {
-                        return DatabaseRowReadResult.Fail("WCDB protection initialization failed: " + protectionCode);
-                    }
-
                     var initCode = WcdbNativeApi.WcdbInit();
                     if (initCode != 0)
                     {
@@ -489,7 +493,6 @@ namespace WeChatSync
 
             return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows, schemaSqls);
         }
-
 
         private QueryRowsResult ExecQuery(long handle, string kind, string path, string sql)
         {

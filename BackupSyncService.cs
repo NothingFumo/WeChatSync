@@ -29,7 +29,7 @@ namespace WeChatSync
             ISyncCheckpointStore checkpointStore,
             FileSyncPlanner planner,
             UploadQueue uploadQueue,
-            DatabaseSyncQueue databaseSyncQueue,
+            DatabaseSyncQueue databaseSyncQueue)
         {
             if (config == null) throw new ArgumentNullException("config");
             if (accountDiscovery == null) throw new ArgumentNullException("accountDiscovery");
@@ -172,8 +172,7 @@ namespace WeChatSync
             if (item == null || string.IsNullOrWhiteSpace(item.SourcePath)) return;
 
             // 只有上传客户端确认成功后才推进 checkpoint；失败重试不会污染状态。
-            // 数据库使用快照上传时，checkpoint 记录的是“本次快照对应的源文件水位”，
-            // 如果微信在上传过程中继续写入，下一轮扫描仍能发现新的文件版本。
+            // 数据库原始文件不会进入普通上传队列，因此这里仅记录媒体和普通文件的水位。
             if (item.UploadedLastWriteUtc != default(DateTime))
             {
                 _checkpointStore.MarkUploaded(

@@ -86,6 +86,7 @@ namespace WeChatSync
         private readonly IDatabaseRowCursorStore _rowCursorStore;
         private readonly TimeSpan _retryDelay;
         private readonly int _maxRowsPerBatch;
+        private readonly Action<DatabaseSyncItem, string> _onCredentialFailure;
 
         public DatabaseSyncQueue(IDatabaseSyncClient client, TimeSpan retryDelay)
             : this(client, retryDelay, null, null, 1000)
@@ -101,6 +102,17 @@ namespace WeChatSync
             IDatabaseRowReader rowReader,
             IDatabaseRowCursorStore rowCursorStore,
             int maxRowsPerBatch)
+            : this(client, retryDelay, rowReader, rowCursorStore, maxRowsPerBatch, null)
+        {
+        }
+
+        public DatabaseSyncQueue(
+            IDatabaseSyncClient client,
+            TimeSpan retryDelay,
+            IDatabaseRowReader rowReader,
+            IDatabaseRowCursorStore rowCursorStore,
+            int maxRowsPerBatch,
+            Action<DatabaseSyncItem, string> onCredentialFailure)
         {
             if (client == null) throw new ArgumentNullException("client");
             _client = client;
@@ -108,6 +120,7 @@ namespace WeChatSync
             _rowCursorStore = rowCursorStore;
             _retryDelay = retryDelay;
             _maxRowsPerBatch = maxRowsPerBatch > 0 ? maxRowsPerBatch : 1000;
+            _onCredentialFailure = onCredentialFailure;
         }
 
         public int Count
@@ -187,6 +200,11 @@ namespace WeChatSync
                                 item.Rows = new List<DatabaseSyncedRow>();
                                 item.RowReadStatus = "failed";
                                 item.RowReadError = rowReadResult == null ? "Database row reader returned no result." : rowReadResult.Error;
+                                if (IsCredentialFailure(item.RowReadError))
+                                {
+                                    // 只有明确属于 key/密码不可用的失败才触发重新获取。网络或服务端错误不走这里。
+                                    if (_onCredentialFailure != null) _onCredentialFailure(item, item.RowReadError);
+                                }
                                 Requeue(item, key);
                                 await Task.Delay(_retryDelay, cancellationToken).ConfigureAwait(false);
                                 continue;
@@ -264,6 +282,15 @@ namespace WeChatSync
         private static string BuildKey(DatabaseSyncItem item)
         {
             return string.Join("|", item.AccountId ?? string.Empty, item.DatabaseRelativePath ?? string.Empty);
+        }
+
+        internal static bool IsCredentialFailure(string error)
+        {
+            if (string.IsNullOrWhiteSpace(error)) return false;
+            return error.IndexOf("Database key is not available", StringComparison.OrdinalIgnoreCase) >= 0
+                   || error.IndexOf("WCDB account open failed", StringComparison.OrdinalIgnoreCase) >= 0
+                   || error.IndexOf("key", StringComparison.OrdinalIgnoreCase) >= 0
+                   && error.IndexOf("not available", StringComparison.OrdinalIgnoreCase) >= 0;
         }
     }
 }

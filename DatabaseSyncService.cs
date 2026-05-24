@@ -108,6 +108,15 @@ namespace WeChatSync
             _maxRowsPerBatch = maxRowsPerBatch > 0 ? maxRowsPerBatch : 1000;
         }
 
+        public int Count
+        {
+            get
+            {
+                // Count 仅用于测试和状态观察，仍通过锁读取避免看到队列修改中的瞬时状态。
+                lock (_lockObj) return _queue.Count;
+            }
+        }
+
         /// <summary>
         /// 将数据库变化放入单线程队列；同一账号同一数据库在处理完成前只保留一份。
         /// </summary>

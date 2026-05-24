@@ -11,6 +11,7 @@ namespace WeChatSync
         // 多条后台链路会同时回调 key 发现、图片扫描和数据库上传，状态集合必须串行访问。
         private readonly object _lockObj = new object();
         private readonly HashSet<string> _databaseKeyAccounts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _invalidDatabaseKeyAccounts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _imageKeyAccounts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
@@ -33,7 +34,35 @@ namespace WeChatSync
             if (string.IsNullOrWhiteSpace(accountId)) return false;
             lock (_lockObj)
             {
+                _invalidDatabaseKeyAccounts.Remove(accountId.Trim());
                 return _databaseKeyAccounts.Add(accountId.Trim());
+            }
+        }
+
+        /// <summary>
+        /// 判断账号是否存在“已保存但验证失败”的数据库 key。该状态需要用户确认后再重新获取，
+        /// 防止后台 Hook 在密码失效时静默重复执行敏感获取流程。
+        /// </summary>
+        public bool HasInvalidDatabaseKey(string accountId)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return false;
+            lock (_lockObj)
+            {
+                return _invalidDatabaseKeyAccounts.Contains(accountId);
+            }
+        }
+
+        /// <summary>
+        /// 标记账号本地保存的数据库 key 已失效。这里不保存原始 key，只记录账号状态。
+        /// </summary>
+        public bool MarkDatabaseKeyInvalid(string accountId)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return false;
+            lock (_lockObj)
+            {
+                var normalized = accountId.Trim();
+                _databaseKeyAccounts.Remove(normalized);
+                return _invalidDatabaseKeyAccounts.Add(normalized);
             }
         }
 

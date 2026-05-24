@@ -169,10 +169,27 @@ namespace WeChatSync
 
         private void MarkUploaded(UploadItem item)
         {
-            if (item == null || string.IsNullOrWhiteSpace(item.SourcePath) || !File.Exists(item.SourcePath)) return;
+            if (item == null || string.IsNullOrWhiteSpace(item.SourcePath)) return;
 
             // 只有上传客户端确认成功后才推进 checkpoint；失败重试不会污染状态。
-            _checkpointStore.MarkUploaded(FileSyncPlanner.GetCheckpointKey(item), new FileInfo(item.SourcePath));
+            // 数据库使用快照上传时，checkpoint 记录的是“本次快照对应的源文件水位”，
+            // 如果微信在上传过程中继续写入，下一轮扫描仍能发现新的文件版本。
+            if (item.UploadedLastWriteUtc != default(DateTime))
+            {
+                _checkpointStore.MarkUploaded(
+                    FileSyncPlanner.GetCheckpointKey(item),
+                    new FileSyncState
+                    {
+                        Length = item.UploadedLength,
+                        LastWriteUtc = item.UploadedLastWriteUtc
+                    });
+                return;
+            }
+
+            if (File.Exists(item.SourcePath))
+            {
+                _checkpointStore.MarkUploaded(FileSyncPlanner.GetCheckpointKey(item), new FileInfo(item.SourcePath));
+            }
         }
 
         private IList<DatabaseSyncItem> PlanDatabaseSyncItems(WeChatAccount account)

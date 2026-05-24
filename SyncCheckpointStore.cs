@@ -25,6 +25,7 @@ namespace WeChatSync
         void Save(IDictionary<string, FileSyncState> states);
         bool IsUpToDate(string key, FileInfo file);
         void MarkUploaded(string key, FileInfo file);
+        void MarkUploaded(string key, FileSyncState state);
     }
 
     /// <summary>
@@ -114,14 +115,20 @@ namespace WeChatSync
         public void MarkUploaded(string key, FileInfo file)
         {
             if (file == null || !file.Exists) return;
+            MarkUploaded(key, new FileSyncState
+            {
+                Length = file.Length,
+                LastWriteUtc = file.LastWriteTimeUtc
+            });
+        }
+
+        public void MarkUploaded(string key, FileSyncState state)
+        {
+            if (state == null) return;
             lock (_lockObj)
             {
                 // 每次成功上传后立即落盘，宁可多写一次文件，也不冒程序退出丢进度的风险。
-                _states[key] = new FileSyncState
-                {
-                    Length = file.Length,
-                    LastWriteUtc = file.LastWriteTimeUtc
-                };
+                _states[key] = state;
                 Save(_states);
             }
         }

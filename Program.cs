@@ -51,7 +51,9 @@ namespace WeChatSync
                 ImageKeyService imageKeyService = new ImageKeyService();
                 var databaseKeyProvider = new InMemoryDatabaseKeyProvider();
                 var accountKeyStatusStore = new AccountKeyStatusStore();
+                var databaseSecretStore = new DatabaseSecretStore(syncConfig.SecretDirectory);
                 var currentAccountService = new WeChatCurrentAccountService();
+                LoadPersistedDatabaseKeys(syncConfig, databaseKeyProvider, accountKeyStatusStore, databaseSecretStore);
                 BackupSyncService syncService = CreateBackupSyncService(syncConfig, databaseKeyProvider);
                 syncService.Start();
 
@@ -151,7 +153,12 @@ namespace WeChatSync
             IDatabaseKeyProvider databaseKeyProvider)
         {
             // 将同步依赖集中在这里组装，便于测试分别覆盖 planner、queue、checkpoint 等小组件。
-            var uploadClient = new HttpUploadClient(config.ServerBaseUrl, config.UploadTimeout);
+            var uploadClient = new HttpUploadClient(
+                config.ServerBaseUrl,
+                config.UploadTimeout,
+                config.ClientMachineId,
+                config.SnapshotDirectory,
+                config.ServerAuthToken);
             var uploadQueue = new UploadQueue(uploadClient, config.RetryDelay);
             var databaseSyncQueue = new DatabaseSyncQueue(
                 uploadClient,
@@ -166,6 +173,63 @@ namespace WeChatSync
                 new FileSyncPlanner(),
                 uploadQueue,
                 databaseSyncQueue,
+        }
+
+        /// <summary>
+        /// 启动时优先读取本地 DPAPI 保护的数据库 key。只要已保存 key 能通过 WCDB 打开账号数据库，
+        /// 就写入运行期 provider 并标记账号完成，后续不会再触发 native Hook 获取流程。
+        /// </summary>
+        private static void LoadPersistedDatabaseKeys(
+            SyncConfig config,
+            InMemoryDatabaseKeyProvider databaseKeyProvider,
+            AccountKeyStatusStore keyStatusStore,
+            DatabaseSecretStore secretStore)
+        {
+            if (config == null) config = SyncConfig.FromEnvironment();
+            if (databaseKeyProvider == null) throw new ArgumentNullException("databaseKeyProvider");
+            if (keyStatusStore == null) throw new ArgumentNullException("keyStatusStore");
+            if (secretStore == null) throw new ArgumentNullException("secretStore");
+
+            IList<WeChatAccount> accounts;
+            try
+            {
+                accounts = new AccountDiscoveryService().DiscoverAccounts(config.RootSearchPath);
+            }
+            catch (Exception ex)
+            {
+                return;
+            }
+
+            foreach (var account in accounts)
+            {
+                if (account == null || string.IsNullOrWhiteSpace(account.Wxid)) continue;
+
+                string savedPassword;
+                DatabaseSecretRecord record;
+                string error;
+                if (!secretStore.TryLoadPassword(account.Wxid, out savedPassword, out record, out error))
+                {
+                    if (record != null)
+                    {
+                        // DPAPI 解密失败代表保存记录不可用；这里不打印 payload 或明文，等待用户确认后再重新获取。
+                        keyStatusStore.MarkDatabaseKeyInvalid(account.Wxid);
+                    }
+                    continue;
+                }
+
+                // 已保存密码也必须真实打开数据库后才能复用；失败时标记失效，避免后台静默重新获取。
+                if (WcdbDatabaseRowReader.CanOpenAccount(account, savedPassword, logger))
+                {
+                    databaseKeyProvider.SetKey(account.Wxid, savedPassword);
+                    keyStatusStore.MarkDatabaseKey(account.Wxid);
+                    secretStore.MarkVerified(account.Wxid);
+                }
+                else
+                {
+                    keyStatusStore.MarkDatabaseKeyInvalid(account.Wxid);
+                    secretStore.MarkInvalid(account.Wxid);
+                }
+            }
         }
 
 

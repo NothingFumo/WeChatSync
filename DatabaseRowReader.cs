@@ -35,6 +35,21 @@ namespace WeChatSync
                 { "values", Values ?? new Dictionary<string, object>() }
             };
         }
+
+        /// <summary>
+        /// 转成服务端写 SQLite 的行形状：rowid 作为隐藏主键进入 values，便于幂等 upsert。
+        /// </summary>
+        public IDictionary<string, object> ToChangeRowObject()
+        {
+            var values = Values == null
+                ? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, object>(Values, StringComparer.OrdinalIgnoreCase);
+            if (!values.ContainsKey("rowid"))
+            {
+                values["rowid"] = RowId;
+            }
+            return values;
+        }
     }
 
     /// <summary>
@@ -65,6 +80,7 @@ namespace WeChatSync
     public sealed class DatabaseRowReadResult
     {
         public bool Success { get; set; }
+        public IList<string> SchemaSqls { get; set; }
         public IList<DatabaseSyncedRow> Rows { get; set; }
         public IList<DatabaseRowWatermark> Watermarks { get; set; }
         public bool HasMoreRows { get; set; }
@@ -73,11 +89,13 @@ namespace WeChatSync
         public static DatabaseRowReadResult Ok(
             IList<DatabaseSyncedRow> rows,
             IList<DatabaseRowWatermark> watermarks,
-            bool hasMoreRows)
+            bool hasMoreRows,
+            IList<string> schemaSqls = null)
         {
             return new DatabaseRowReadResult
             {
                 Success = true,
+                SchemaSqls = schemaSqls ?? new List<string>(),
                 Rows = rows ?? new List<DatabaseSyncedRow>(),
                 Watermarks = watermarks ?? new List<DatabaseRowWatermark>(),
                 HasMoreRows = hasMoreRows
@@ -89,6 +107,7 @@ namespace WeChatSync
             return new DatabaseRowReadResult
             {
                 Success = false,
+                SchemaSqls = new List<string>(),
                 Rows = new List<DatabaseSyncedRow>(),
                 Watermarks = new List<DatabaseRowWatermark>(),
                 Error = error
@@ -375,6 +394,7 @@ namespace WeChatSync
             }
 
             var rows = new List<DatabaseSyncedRow>();
+            var schemaSqls = new List<string>();
             var tableWatermarks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var hasMoreRows = false;
             var tables = tablesResult.Rows;
@@ -390,7 +410,12 @@ namespace WeChatSync
 
                 var tableName = ConvertToString(GetValue(tableRow, "name"));
                 if (string.IsNullOrWhiteSpace(tableName)) continue;
-                if (IsWithoutRowIdTable(ConvertToString(GetValue(tableRow, "sql")))) continue;
+                var tableSchemaSql = ConvertToString(GetValue(tableRow, "sql"));
+                if (!string.IsNullOrWhiteSpace(tableSchemaSql))
+                {
+                    schemaSqls.Add(tableSchemaSql);
+                }
+                if (IsWithoutRowIdTable(tableSchemaSql)) continue;
 
                 // 多读一行用于判断是否还有后续批次，实际上传仍裁剪回 remaining 条。
                 var lastRowId = cursorStore == null
@@ -462,7 +487,7 @@ namespace WeChatSync
                 })
                 .ToList();
 
-            return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows);
+            return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows, schemaSqls);
         }
 
 

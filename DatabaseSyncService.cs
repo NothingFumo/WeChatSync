@@ -18,6 +18,7 @@ namespace WeChatSync
         public string PrimaryDatabasePath { get; set; }
         public string DatabaseRelativePath { get; set; }
         public string ChangeKind { get; set; }
+        public IList<string> SchemaSqls { get; set; }
         public IList<DatabaseSyncedRow> Rows { get; set; }
         public bool HasMoreRows { get; set; }
         public string RowReadStatus { get; set; }
@@ -57,6 +58,7 @@ namespace WeChatSync
                 PrimaryDatabasePath = primaryDatabasePath,
                 DatabaseRelativePath = databaseRelativePath,
                 ChangeKind = string.IsNullOrWhiteSpace(changeKind) ? "changed" : changeKind,
+                SchemaSqls = new List<string>(),
                 Rows = new List<DatabaseSyncedRow>(),
                 RowReadStatus = "pending"
             };
@@ -181,6 +183,7 @@ namespace WeChatSync
 
                             if (rowReadResult == null || !rowReadResult.Success)
                             {
+                                item.SchemaSqls = new List<string>();
                                 item.Rows = new List<DatabaseSyncedRow>();
                                 item.RowReadStatus = "failed";
                                 item.RowReadError = rowReadResult == null ? "Database row reader returned no result." : rowReadResult.Error;
@@ -189,6 +192,7 @@ namespace WeChatSync
                                 continue;
                             }
 
+                            item.SchemaSqls = rowReadResult.SchemaSqls ?? new List<string>();
                             item.Rows = rowReadResult.Rows ?? new List<DatabaseSyncedRow>();
                             item.HasMoreRows = rowReadResult.HasMoreRows;
                             item.RowReadStatus = item.HasMoreRows ? "partial" : "ok";
@@ -196,6 +200,7 @@ namespace WeChatSync
                         }
                         else
                         {
+                            item.SchemaSqls = item.SchemaSqls ?? new List<string>();
                             item.Rows = item.Rows ?? new List<DatabaseSyncedRow>();
                             item.HasMoreRows = false;
                             item.RowReadStatus = "not_configured";

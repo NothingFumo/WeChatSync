@@ -169,29 +169,37 @@ namespace WeChatSync.RowSync
                 var archiveTable = "_wcs_anti_revoke_archive_" + tableName;
                 var triggerName = "anti_revoke_capture_delete_" + tableName;
 
-                // 1) 归档表：结构克隆（含全部列）
+                // 1) 归档表：结构克隆（含全部列）；已存在时同步源表新增列
                 var error = SqlcipherInterop.Execute(db,
                     "CREATE TABLE IF NOT EXISTS " + QuoteIdentifier(archiveTable) + " AS SELECT * FROM " + QuoteIdentifier(tableName) + " WHERE 0");
                 if (error != null)
                 {
                     result.Failed++;
-
                     continue;
                 }
+                SyncArchiveColumns(db, tableName, archiveTable);
 
-                // 2) 触发器：BEFORE DELETE 快照原始行，不中止删除（客户端无感知）
+                // 2) 触发器：BEFORE DELETE 快照原始行（显式列清单——避免源表加列后
+                //    INSERT SELECT * 列数不匹配导致触发器报错中止微信 DELETE，用户可见故障）
+                var columns = GetColumnNames(db, tableName);
+                if (columns.Count == 0)
+                {
+                    result.Failed++;
+                    continue;
+                }
+                var columnList = string.Join(", ", columns.ConvertAll(QuoteIdentifier));
                 var triggerSql =
-                    "CREATE TRIGGER IF NOT EXISTS " + QuoteIdentifier(triggerName) +
+                    "DROP TRIGGER IF EXISTS " + QuoteIdentifier(triggerName) + "; " +
+                    "CREATE TRIGGER " + QuoteIdentifier(triggerName) +
                     " BEFORE DELETE ON " + QuoteIdentifier(tableName) +
                     " FOR EACH ROW WHEN OLD.local_type != 10000 BEGIN " +
-                    "INSERT INTO " + QuoteIdentifier(archiveTable) +
-                    " SELECT * FROM " + QuoteIdentifier(tableName) + " WHERE rowid = OLD.rowid; " +
+                    "INSERT INTO " + QuoteIdentifier(archiveTable) + " (" + columnList + ") " +
+                    "SELECT " + columnList + " FROM " + QuoteIdentifier(tableName) + " WHERE rowid = OLD.rowid; " +
                     "END";
                 error = SqlcipherInterop.Execute(db, triggerSql);
                 if (error != null)
                 {
                     result.Failed++;
-
                     continue;
                 }
 
@@ -289,6 +297,38 @@ namespace WeChatSync.RowSync
             {
             }
             return null;
+        }
+
+        /// <summary>源表列名清单（pragma_table_info）。</summary>
+        private static List<string> GetColumnNames(IntPtr db, string table)
+        {
+            var names = new List<string>();
+            var rows = SqlcipherInterop.Query(db,
+                "SELECT name FROM pragma_table_info(" + QuoteIdentifier(table) + ")");
+            foreach (var row in rows)
+            {
+                var name = ConvertToString(GetValue(row, "name"));
+                if (!string.IsNullOrEmpty(name))
+                {
+                    names.Add(name);
+                }
+            }
+            return names;
+        }
+
+        /// <summary>归档表缺列时补加（源表微信升级新增列 → 触发器列清单跟随，避免 INSERT 失败中止 DELETE）。</summary>
+        private static void SyncArchiveColumns(IntPtr db, string table, string archiveTable)
+        {
+            var sourceColumns = GetColumnNames(db, table);
+            var archiveColumns = GetColumnNames(db, archiveTable);
+            foreach (var column in sourceColumns)
+            {
+                if (!archiveColumns.Contains(column, StringComparer.OrdinalIgnoreCase))
+                {
+                    SqlcipherInterop.Execute(db,
+                        "ALTER TABLE " + QuoteIdentifier(archiveTable) + " ADD COLUMN " + QuoteIdentifier(column));
+                }
+            }
         }
 
         private static object GetValue(IDictionary<string, object> row, string key)

@@ -141,7 +141,8 @@ namespace WeChatSync
             }
             foreach (var suffix in DatabaseFileSuffixes)
             {
-                if (fileName.EndsWith(suffix + ".db", StringComparison.Ordinal))
+                // WAL/SHM/JOURNAL 边车实际命名：message_0.db-wal（-wal 在 .db 之后）
+                if (fileName.EndsWith(".db" + suffix, StringComparison.Ordinal))
                 {
                     return true;
                 }

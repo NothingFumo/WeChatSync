@@ -19,8 +19,9 @@ namespace WeChatSync.RowSync
         public const int Done = 101;  // SQLITE_DONE
         public const int OpenReadWrite = 0x2; // READWRITE（无 CREATE：TOCTOU 下文件消失不建空文件）
 
+        // 路径以 UTF-8 byte[] 传入（DllImport string 默认 ANSI，中文路径会打不开库）
         [DllImport("sqlcipher.dll", CallingConvention = CallingConvention.Cdecl)]
-        public static extern int sqlite3_open_v2(string filename, out IntPtr db, int flags, string vfs);
+        public static extern int sqlite3_open_v2(byte[] filename, out IntPtr db, int flags, string vfs);
 
         [DllImport("sqlcipher.dll", CallingConvention = CallingConvention.Cdecl)]
         public static extern int sqlite3_close_v2(IntPtr db);
@@ -224,7 +225,7 @@ namespace WeChatSync.RowSync
                 return db;
             }
             IntPtr opened;
-            var rc = SqlcipherInterop.sqlite3_open_v2(path, out opened, SqlcipherInterop.OpenReadWrite, null);
+            var rc = SqlcipherInterop.sqlite3_open_v2(SqlcipherInterop.ToUtf8Z(path), out opened, SqlcipherInterop.OpenReadWrite, null);
             if (rc != SqlcipherInterop.Ok)
             {
                 throw new SqlcipherException("数据库打开失败: " + path, rc);

@@ -36,6 +36,13 @@ namespace WeChatSync
         private readonly Uri _databaseChangesUri;
         private readonly string _serverAuthToken;
         private readonly TimeSpan _fileTimeout;
+        private readonly TimeSpan _rowTimeout;
+
+        private static TimeSpan MaxTimeout(TimeSpan a, TimeSpan? b)
+        {
+            if (b == null || b.Value <= a) return a;
+            return b.Value;
+        }
         private bool _disposeClient;
 
         public HttpUploadClient(string serverBaseUrl, TimeSpan timeout, string serverAuthToken = null, TimeSpan? fileTimeout = null)
@@ -50,8 +57,11 @@ namespace WeChatSync
             if (string.IsNullOrWhiteSpace(serverBaseUrl)) throw new ArgumentException("Server base URL is required.", "serverBaseUrl");
 
             _httpClient = httpClient;
-            _httpClient.Timeout = timeout;
+            // 全局超时取两者较大：文件上传（大媒体）受 HttpClient.Timeout 硬限制，
+            // 若保持 60s 会覆盖 CTS 的 10min；行级载荷改用 CTS 收窄
+            _httpClient.Timeout = MaxTimeout(timeout, fileTimeout);
             _fileTimeout = fileTimeout ?? timeout;
+            _rowTimeout = timeout;
             var baseUrl = serverBaseUrl.TrimEnd('/');
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
             _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
@@ -116,14 +126,19 @@ namespace WeChatSync
             if (item == null) throw new ArgumentNullException("item");
 
             var json = DatabaseSyncPayload.Build(item);
-            using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
-            using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
+            // 行级载荷超时收窄到 UploadTimeout（HttpClient.Timeout 已放大给文件通道）
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                request.Content = content;
-                ApplyAuthHeader(request);
-                using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                timeoutCts.CancelAfter(_rowTimeout);
+                using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
                 {
-                    return response.IsSuccessStatusCode;
+                    request.Content = content;
+                    ApplyAuthHeader(request);
+                    using (var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false))
+                    {
+                        return response.IsSuccessStatusCode;
+                    }
                 }
             }
         }

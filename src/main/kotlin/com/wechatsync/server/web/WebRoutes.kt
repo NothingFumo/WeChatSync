@@ -52,11 +52,19 @@ fun Route.webRoutes(
             val path = context.request.local.uri
             val exempt = path.endsWith("/login") || path.endsWith("/setup") || path.endsWith("/status")
             if (!exempt) {
-                val token = context.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
-                    ?: context.request.queryParameters["token"]
-                if (token == null || !auth.validateSession(token)) {
-                    context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未登录"))
+                // {wxid} 账号白名单:防止路径穿越移出账号沙箱(与同步侧一致)
+                val segments = path.trim('/').split('/')
+                val wxid = if (segments.size >= 3 && segments[0] == "api" && segments[1] == "web") segments[2] else ""
+                if (wxid != "accounts" && !com.wechatsync.server.storage.StorageLayout.isValidAccount(wxid)) {
+                    context.respond(HttpStatusCode.BadRequest, ErrorResponse("非法账号标识"))
                     finish()
+                } else {
+                    val token = context.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
+                        ?: context.request.queryParameters["token"]
+                    if (token == null || !auth.validateSession(token)) {
+                        context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未登录"))
+                        finish()
+                    }
                 }
             }
         }

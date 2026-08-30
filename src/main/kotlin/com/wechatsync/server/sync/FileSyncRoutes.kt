@@ -49,7 +49,7 @@ fun Route.fileSyncRoutes(
     // 每 uploadId 一把组装锁(客户端串行传片,锁仅防并发到达)
     val chunkLocks = ConcurrentHashMap<String, Mutex>()
     val uploadsDir = layout.dataDir.resolve("uploads")
-    // 启动清理:超过 24 小时未完成的分片目录(客户端中途放弃的残留)
+    // 启动清理:超过 24 小时未完成的分片目录 + mirror 下上传临时文件残留
     runCatching {
         if (Files.isDirectory(uploadsDir)) {
             Files.list(uploadsDir).use { s ->
@@ -61,7 +61,21 @@ fun Route.fileSyncRoutes(
                 }
             }
         }
+        val mirrorRoot = layout.mirrorDir("").parent
+        if (mirrorRoot != null && Files.isDirectory(mirrorRoot)) {
+            Files.walk(mirrorRoot, 8).use { s ->
+                s.filter { Files.isRegularFile(it) }
+                    .filter { val n = it.fileName.toString(); n.contains(".uploading.") || n.contains(".assembling.") }
+                    .forEach { f ->
+                        runCatching {
+                            val age = System.currentTimeMillis() - Files.getLastModifiedTime(f).toMillis()
+                            if (age > 24 * 3600_000L) Files.deleteIfExists(f)
+                        }
+                    }
+            }
+        }
     }
+    chunkLocks.clear() // 清理后旧锁全部失效
 
     post("/files") {
         val account = call.request.header("X-Account")?.trim().orEmpty()
@@ -100,6 +114,9 @@ fun Route.fileSyncRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("分片数超限"))
                 return@post
             }
+            if (!Files.isDirectory(uploadsDir.resolve(uploadId))) {
+                chunkLocks.remove(uploadId) // 旧分片已清理,回收残留锁
+            }
             val lock = chunkLocks.computeIfAbsent(uploadId) { Mutex() }
             lock.withLock {
                 val chunkDir = uploadsDir.resolve(uploadId).normalize()
@@ -135,6 +152,13 @@ fun Route.fileSyncRoutes(
                 val missing = (0 until chunkTotal).firstOrNull { !Files.isRegularFile(chunkDir.resolve("$it.part")) }
                 if (missing != null) {
                     call.respond(HttpStatusCode.BadRequest, ErrorResponse("分片缺失 index=$missing"))
+                    return@post
+                }
+                val totalParts = (0 until chunkTotal).sumOf { Files.size(chunkDir.resolve("$it.part")) }
+                if (totalParts > MAX_FILE_SIZE) {
+                    runCatching { deleteRecursively(chunkDir) }
+                    chunkLocks.remove(uploadId)
+                    call.respond(HttpStatusCode.PayloadTooLarge, ErrorResponse("文件超过上限"))
                     return@post
                 }
                 target.parent?.createDirectories()
@@ -173,35 +197,40 @@ fun Route.fileSyncRoutes(
         val digest = MessageDigest.getInstance("SHA-256")
         val tmp = target.resolveSibling("${target.fileName}.uploading.${java.util.UUID.randomUUID()}")
         var size = 0L
-        tmp.outputStream().use { out ->
-            val channel = call.receiveChannel()
-            while (!channel.isClosedForRead) {
-                val packet = channel.readRemaining(64 * 1024) ?: break
-                val chunk = packet.readBytes()
-                if (chunk.isEmpty()) break
-                out.write(chunk)
-                digest.update(chunk)
-                size += chunk.size
-                if (size > MAX_FILE_SIZE) {
-                    out.flush()
-                    throw TooLargeBodyException("文件超过上限")
+        var moved = false
+        try {
+            tmp.outputStream().use { out ->
+                val channel = call.receiveChannel()
+                while (!channel.isClosedForRead) {
+                    val packet = channel.readRemaining(64 * 1024) ?: break
+                    val chunk = packet.readBytes()
+                    if (chunk.isEmpty()) break
+                    out.write(chunk)
+                    digest.update(chunk)
+                    size += chunk.size
+                    if (size > MAX_FILE_SIZE) {
+                        out.flush()
+                        throw TooLargeBodyException("文件超过上限")
+                    }
                 }
             }
-        }
-        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
 
-        if (expectedSha.isNotEmpty() && !MessageDigest.isEqual(expectedSha.toByteArray(), actualSha.toByteArray())) {
-            Files.deleteIfExists(tmp)
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse("SHA-256 校验失败,期望 $expectedSha,实际 $actualSha"))
-            return@post
-        }
+            if (expectedSha.isNotEmpty() && !MessageDigest.isEqual(expectedSha.toByteArray(), actualSha.toByteArray())) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("SHA-256 校验失败,期望 $expectedSha,实际 $actualSha"))
+                return@post
+            }
 
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            moved = true
         if (mtime != null) {
             runCatching { Files.setLastModifiedTime(target, FileTime.from(mtime)) }
         }
         log.info("文件镜像落盘 account={} path={} size={} sha256={}", account, relPath, size, actualSha)
         call.respond(HttpStatusCode.Created, FileUploadResponse(relPath, size, actualSha))
+        } finally {
+            if (!moved) Files.deleteIfExists(tmp)
+        }
     }
 }
 

@@ -126,6 +126,35 @@ namespace WeChatSync.KeyChain
             out UIntPtr lpNumberOfBytesRead);
 
         /// <summary>
+        /// 轻量进程检测：仅枚举进程表判断 Weixin.exe 是否运行（几 ms，零内存读取）。
+        /// 用于密钥链轮询前置——进程不在不做完整提取，微信启动后 ≤60s 内恢复。
+        /// </summary>
+        public static bool IsWeixinRunning()
+        {
+            var snapshot = CreateToolhelp32Snapshot(Th32csSnapprocess, 0);
+            if (snapshot == IntPtr.Zero)
+            {
+                return false;
+            }
+            try
+            {
+                var processEntry = new ProcessEntry32W { DwSize = (uint)Marshal.SizeOf(typeof(ProcessEntry32W)) };
+                for (var ok = Process32FirstW(snapshot, ref processEntry); ok; ok = Process32NextW(snapshot, ref processEntry))
+                {
+                    if (string.Equals(processEntry.SzExeFile, "Weixin.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            finally
+            {
+                CloseHandle(snapshot);
+            }
+        }
+
+        /// <summary>
         /// 执行一次完整提取；Weixin 未运行或版本不支持时返回 null。
         /// </summary>
         public static WeChatKeyResult Extract()

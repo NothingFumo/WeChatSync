@@ -63,7 +63,15 @@ namespace WeChatSync.KeyChain
             {
                 try
                 {
-                    // Weixin 未登录/未运行时返回 null，静默重试
+                    // 轻量进程检测前置：微信未运行不做完整提取（保持 60s 周期，启动后快速恢复）
+                    if (!WeChatKeyExtractor.IsWeixinRunning())
+                    {
+                        consecutiveFailures = 0;
+                        await Task.Delay(_config.KeyRefreshInterval, token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // Weixin 运行中：完整提取；版本不兼容等失败计入退避
                     var result = WeChatKeyExtractor.Extract();
                     if (result != null && !string.IsNullOrWhiteSpace(result.WxId))
                     {

@@ -116,35 +116,39 @@ namespace WeChatSync.RowSync
 
             try
             {
-                using (var connection = WcdbConnection.Open(sessionDbPath, key.DbKey, key.WxId))
+                // native 全局状态串行化：与行级读取互斥
+                lock (WcdbConnection.NativeLock)
                 {
-                    var handle = connection.Handle;
-                    var sessionIds = QuerySessionCandidates(handle, accountDirectory);
-                    result.Candidates = sessionIds.Count;
-
-                    foreach (var sessionId in sessionIds)
+                    using (var connection = WcdbConnection.Open(sessionDbPath, key.DbKey, key.WxId))
                     {
-                        if (_cancellation.IsCancellationRequested)
+                        var handle = connection.Handle;
+                        var sessionIds = QuerySessionCandidates(handle, accountDirectory);
+                        result.Candidates = sessionIds.Count;
+
+                        foreach (var sessionId in sessionIds)
                         {
-                            break;
-                        }
-                        if (!HasMessageTables(handle, sessionId))
-                        {
-                            result.Skipped++; // 无消息表的会话装不了触发器
-                            continue;
-                        }
-                        var installState = InstallTrigger(handle, sessionId);
-                        if (installState == TriggerInstallState.Installed)
-                        {
-                            result.Installed++;
-                        }
-                        else if (installState == TriggerInstallState.AlreadyInstalled)
-                        {
-                            result.AlreadyInstalled++;
-                        }
-                        else
-                        {
-                            result.Failed++;
+                            if (_cancellation.IsCancellationRequested)
+                            {
+                                break;
+                            }
+                            if (!HasMessageTables(handle, sessionId))
+                            {
+                                result.Skipped++; // 无消息表的会话装不了触发器
+                                continue;
+                            }
+                            var installState = InstallTrigger(handle, sessionId);
+                            if (installState == TriggerInstallState.Installed)
+                            {
+                                result.Installed++;
+                            }
+                            else if (installState == TriggerInstallState.AlreadyInstalled)
+                            {
+                                result.AlreadyInstalled++;
+                            }
+                            else
+                            {
+                                result.Failed++;
+                            }
                         }
                     }
                 }

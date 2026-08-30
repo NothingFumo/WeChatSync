@@ -22,6 +22,7 @@ namespace WeChatSync.RowSync
         private readonly KeyStore _keyStore;
         private readonly TimeSpan _retryDelay;
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private readonly ManualResetEventSlim _deployRequested = new ManualResetEventSlim(false);
         private Thread _deployLoop;
 
         public AntiRevokeDeployer(SyncConfig config, KeyStore keyStore)
@@ -38,6 +39,12 @@ namespace WeChatSync.RowSync
 
         }
 
+        /// <summary>请求立即补装（新消息表出现时由文件事件触发，缩小保护窗口）。</summary>
+        public void RequestDeploy()
+        {
+            _deployRequested.Set();
+        }
+
         private void DeployLoop()
         {
             while (!_cancellation.IsCancellationRequested)
@@ -48,9 +55,10 @@ namespace WeChatSync.RowSync
                 }
                 catch (Exception ex)
                 {
-
+                    // 部署失败静默，下轮重试
                 }
-                _cancellation.Token.WaitHandle.WaitOne(_retryDelay);
+                _deployRequested.Wait(_retryDelay, _cancellation.Token);
+                _deployRequested.Reset();
             }
         }
 
@@ -99,10 +107,8 @@ namespace WeChatSync.RowSync
 
             try
             {
-                lock (SqlcipherConnection.NativeLock)
+                using (var connection = SqlcipherConnection.Open(sessionDbPath, key.DbKey))
                 {
-                    using (var connection = SqlcipherConnection.Open(sessionDbPath, key.DbKey))
-                    {
                         // 消息库：db_storage/message 下所有 .db
                         var messageDir = Path.Combine(accountDirectory, "db_storage", "message");
                         if (!Directory.Exists(messageDir))
@@ -110,11 +116,10 @@ namespace WeChatSync.RowSync
                             result.Failed++;
                             return result;
                         }
-                        foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
-                        {
-                            var db = connection.GetDatabase(dbFile);
-                            DeployDatabase(db, result);
-                        }
+                    foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
+                    {
+                        var db = connection.GetDatabase(dbFile);
+                        DeployDatabase(db, result);
                     }
                 }
             }
@@ -189,37 +194,32 @@ namespace WeChatSync.RowSync
             var key = _keyStore.GetKey(wxid);
             if (key == null || string.IsNullOrWhiteSpace(key.DbKey)) return;
 
-            lock (SqlcipherConnection.NativeLock)
+            using (var connection = SqlcipherConnection.Open(sessionDbPath, key.DbKey))
             {
-                using (var connection = SqlcipherConnection.Open(sessionDbPath, key.DbKey))
+                var messageDir = Path.Combine(accountDirectory, "db_storage", "message");
+                if (!Directory.Exists(messageDir)) return;
+                foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
                 {
-                    var messageDir = Path.Combine(accountDirectory, "db_storage", "message");
-                    if (!Directory.Exists(messageDir)) return;
-                    foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
+                    var db = connection.GetDatabase(dbFile);
+                    // 逐触发器删除（SQLite 不支持 DROP TRIGGER 子查询）
+                    var triggers = SqlcipherInterop.Query(db,
+                        "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'anti_revoke_capture_%'");
+                    foreach (var t in triggers)
                     {
-                        var db = connection.GetDatabase(dbFile);
-                        SqlcipherInterop.Execute(db,
-                            "DROP TRIGGER IF EXISTS (SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'anti_revoke_capture_%')");
-                        // 逐触发器删除（SQLite 不支持 DROP TRIGGER 子查询）
-                        var triggers = SqlcipherInterop.Query(db,
-                            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'anti_revoke_capture_%'");
-                        foreach (var t in triggers)
+                        var name = ConvertToString(GetValue(t, "name"));
+                        if (!string.IsNullOrEmpty(name))
                         {
-                            var name = ConvertToString(GetValue(t, "name"));
-                            if (!string.IsNullOrEmpty(name))
-                            {
-                                SqlcipherInterop.Execute(db, "DROP TRIGGER IF EXISTS " + QuoteIdentifier(name));
-                            }
+                            SqlcipherInterop.Execute(db, "DROP TRIGGER IF EXISTS " + QuoteIdentifier(name));
                         }
-                        var archives = SqlcipherInterop.Query(db,
-                            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '_wcs_anti_revoke_archive_%'");
-                        foreach (var t in archives)
+                    }
+                    var archives = SqlcipherInterop.Query(db,
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '_wcs_anti_revoke_archive_%'");
+                    foreach (var t in archives)
+                    {
+                        var name = ConvertToString(GetValue(t, "name"));
+                        if (!string.IsNullOrEmpty(name))
                         {
-                            var name = ConvertToString(GetValue(t, "name"));
-                            if (!string.IsNullOrEmpty(name))
-                            {
-                                SqlcipherInterop.Execute(db, "DROP TABLE IF EXISTS " + QuoteIdentifier(name));
-                            }
+                            SqlcipherInterop.Execute(db, "DROP TABLE IF EXISTS " + QuoteIdentifier(name));
                         }
                     }
                 }
@@ -292,6 +292,7 @@ namespace WeChatSync.RowSync
         public void Dispose()
         {
             _cancellation.Cancel();
+            _deployRequested.Dispose();
         }
 
         /// <summary>单账号部署统计。</summary>

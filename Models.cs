@@ -41,14 +41,6 @@ namespace WeChatSync
             json["values"] = Values ?? new Dictionary<string, object>();
             return json;
         }
-
-        /// <summary>changes[] 落库格式：rowid 注入行值，服务端按 rowid upsert。</summary>
-        public IDictionary<string, object> ToChangeRowObject()
-        {
-            var values = new Dictionary<string, object>(Values ?? new Dictionary<string, object>(), StringComparer.OrdinalIgnoreCase);
-            values["rowId"] = RowId;
-            return values;
-        }
     }
 
     /// <summary>每张表独立推进 rowid 水位。</summary>
@@ -125,18 +117,5 @@ namespace WeChatSync
             return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(payload);
         }
 
-        public static string ComputeSha256Hex(string value)
-        {
-            using (var sha = System.Security.Cryptography.SHA256.Create())
-            {
-                var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(value ?? string.Empty));
-                var builder = new StringBuilder(bytes.Length * 2);
-                foreach (var b in bytes)
-                {
-                    builder.Append(b.ToString("x2", CultureInfo.InvariantCulture));
-                }
-                return builder.ToString();
-            }
-        }
     }
 }

@@ -1,17 +1,16 @@
 package com.wechatsync.server
 
+import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.sync.syncRoutes
 import com.wechatsync.server.storage.StorageLayout
 import com.wechatsync.server.web.webRoutes
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
-import io.ktor.server.auth.Authentication
-import io.ktor.server.auth.authenticate
-import io.ktor.server.auth.bearer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.calllogging.CallLogging
@@ -22,7 +21,9 @@ import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
+import io.ktor.server.routing.intercept
 import io.ktor.server.routing.post
+import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -52,14 +53,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     install(StatusPages) {
         exception<Throwable> { call, cause ->
             log.error("请求处理异常: ${call.request.local.uri}", cause)
-            call.respond(HttpStatusCode.InternalServerError, mapOf("error" to (cause.message ?: "internal error")))
-        }
-    }
-    install(Authentication) {
-        bearer("sync") {
-            authenticate { credential ->
-                if (credential.token == config.syncToken) io.ktor.server.auth.UserIdPrincipal("sync") else null
-            }
+            call.respond(HttpStatusCode.InternalServerError, ErrorResponse(cause.message ?: "internal error"))
         }
     }
 
@@ -72,32 +66,39 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         post("/api/web/login") {
             val body = runCatching { call.receive<LoginRequest>() }.getOrNull()
             if (body == null || !auth.verifyPassword(body.password)) {
-                call.respond(HttpStatusCode.Unauthorized, mapOf("error" to "密码错误"))
+                call.respond(HttpStatusCode.Unauthorized, ErrorResponse("密码错误"))
                 return@post
             }
-            call.respond(mapOf("token" to auth.createSession()))
+            call.respond(LoginResponse(auth.createSession()))
         }
 
         post("/api/web/logout") {
             call.request.header("Authorization")?.removePrefix("Bearer ")?.let { auth.revokeSession(it) }
-            call.respond(mapOf("ok" to true))
+            call.respond(OkResponse(true))
         }
 
         post("/api/web/setup") {
             val body = runCatching { call.receive<SetupRequest>() }.getOrNull()
             if (body == null || !auth.setupPassword(body.setupToken, body.password)) {
-                call.respond(HttpStatusCode.BadRequest, mapOf("error" to "setup token 无效或密码过短"))
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("setup token 无效或密码过短"))
                 return@post
             }
-            call.respond(mapOf("ok" to true))
+            call.respond(OkResponse(true))
         }
 
         get("/api/web/status") {
             call.respond(StatusResponse(passwordSet = auth.isPasswordSet))
         }
 
-        // ---- 同步 API(Bearer 保护)+ 网页数据 API ----
-        authenticate("sync") {
+                // ---- 同步 API(Bearer 保护):手动拦截,行为直白 ----
+        route("/api/sync") {
+            intercept(ApplicationCallPipeline.Call) {
+                val token = context.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim()
+                if (token != config.syncToken) {
+                    context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未授权"))
+                    finish()
+                }
+            }
             syncRoutes(auth, config, layout)
         }
         webRoutes(auth, config, layout)
@@ -112,3 +113,9 @@ data class SetupRequest(val setupToken: String, val password: String)
 
 @Serializable
 data class StatusResponse(val passwordSet: Boolean)
+
+@Serializable
+data class LoginResponse(val token: String)
+
+@Serializable
+data class OkResponse(val ok: Boolean)

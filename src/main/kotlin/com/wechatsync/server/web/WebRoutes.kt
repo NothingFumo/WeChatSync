@@ -43,6 +43,7 @@ fun Route.webRoutes(
     val queries = WebQueries(layout)
     val keys = KeyReader(layout)
     val mediaCache = layout.dataDir.resolve("media-cache")
+    val mediaDecrypt = MediaDecryptService(mediaCache)
 
     route("/api/web") {
         intercept(ApplicationCallPipeline.Call) {
@@ -102,39 +103,26 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 session/md5"))
                 return@get
             }
-            val cached = mediaCache.resolve(wxid).resolve("$md5.img")
-            if (Files.isRegularFile(cached)) {
-                call.response.headers.append("Cache-Control", "public, max-age=86400")
-            call.respondBytes(Files.readAllBytes(cached), ContentType.Image.JPEG)
-                return@get
-            }
-            val dat = queries.resolveImageDat(wxid, session, md5, createTime)
-                ?: run {
-                    call.respond(HttpStatusCode.NotFound, ErrorResponse("图片文件未同步"))
-                    return@get
-                }
             val accountKeys = keys.latest(wxid)
             if (accountKeys?.imageXorKey == null) {
                 call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("缺少图片解密密钥"))
                 return@get
             }
-            val raw = runCatching { Files.readAllBytes(dat) }.getOrNull()
-                ?: run {
-                    call.respond(HttpStatusCode.NotFound, ErrorResponse("图片读取失败"))
-                    return@get
-                }
-            val decrypted = DatDecryptor.decrypt(raw, accountKeys.imageXorKey!!, accountKeys.imageAesKey)
-                ?: run {
-                    call.respond(HttpStatusCode.UnsupportedMediaType, ErrorResponse("不支持的图片格式(wxgf 等)"))
-                    return@get
-                }
-            val contentType = detectImageType(decrypted)
-            if (contentType != null) {
-                runCatching {
-                    mediaCache.resolve(wxid).createDirectories()
-                    Files.write(cached, decrypted)
-                }
+            val decrypted = mediaDecrypt.decryptCached(wxid, md5) {
+                val dat = queries.resolveImageDat(wxid, session, md5, createTime)
+                    ?: return@decryptCached null
+                val raw = runCatching { Files.readAllBytes(dat) }.getOrNull() ?: return@decryptCached null
+                DatDecryptor.decrypt(raw, accountKeys.imageXorKey!!, accountKeys.imageAesKey)
             }
+            if (decrypted == null) {
+                val datExists = queries.resolveImageDat(wxid, session, md5, createTime) != null
+                call.respond(
+                    if (datExists) HttpStatusCode.UnsupportedMediaType else HttpStatusCode.NotFound,
+                    ErrorResponse(if (datExists) "不支持的图片格式(wxgf 等)" else "图片文件未同步"),
+                )
+                return@get
+            }
+            val contentType = detectImageType(decrypted)
             call.response.headers.append("Cache-Control", "public, max-age=86400")
             call.respondBytes(decrypted, contentType ?: ContentType.Application.OctetStream)
         }

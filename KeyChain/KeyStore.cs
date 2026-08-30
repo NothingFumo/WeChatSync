@@ -20,6 +20,7 @@ namespace WeChatSync.KeyChain
             new Dictionary<string, WeChatKeyResult>(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly ManualResetEventSlim _keyInvalidated = new ManualResetEventSlim(false);
+        private DateTime _lastInvalidatedAt = DateTime.MinValue;
         private Task _refreshLoop;
 
         /// <summary>新账号密钥或密钥变化时触发（供密钥同步服务上传服务器）。</summary>
@@ -141,8 +142,14 @@ namespace WeChatSync.KeyChain
         /// </summary>
         public void InvalidateKey(string wxid)
         {
+            // 冷却窗口：防抖动循环（非密钥根因的打开失败会反复触发失效）
             lock (_syncRoot)
             {
+                if (DateTime.UtcNow - _lastInvalidatedAt < TimeSpan.FromMinutes(5))
+                {
+                    return;
+                }
+                _lastInvalidatedAt = DateTime.UtcNow;
                 _byWxid.Remove(wxid ?? string.Empty);
             }
             if (!string.IsNullOrEmpty(wxid))

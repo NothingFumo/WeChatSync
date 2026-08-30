@@ -93,16 +93,31 @@ namespace WeChatSync
                 {
                     _queue.Enqueue(item);
                     planned++;
+                }
 
-                    // 数据库文件同时通知行级同步
-                    if (FileSyncPlanner.IsDatabaseSyncCandidate(item.RelativePath))
-                    {
-                        NotifyDatabaseChanged(account.Wxid, item.RelativePath, item.SourcePath);
-                    }
+                // 数据库文件不进镜像（排除），但事件仍需通知行级同步
+                foreach (var dbFile in EnumerateDatabaseFiles(account.DirectoryPath))
+                {
+                    NotifyDatabaseChanged(account.Wxid, dbFile.Key, dbFile.Value);
+                    planned++;
                 }
                 skipped += items.Count;
             }
 
+        }
+
+        private static IEnumerable<KeyValuePair<string, string>> EnumerateDatabaseFiles(string accountDirectory)
+        {
+            var dbStorage = Path.Combine(accountDirectory, "db_storage");
+            if (!Directory.Exists(dbStorage)) yield break;
+            var prefix = accountDirectory.TrimEnd('\\', '/') + "\\";
+            foreach (var file in Directory.GetFiles(dbStorage, "*.db", SearchOption.AllDirectories))
+            {
+                var full = Path.GetFullPath(file);
+                yield return new KeyValuePair<string, string>(
+                    full.Substring(prefix.Length).Replace('\\', '/'),
+                    full);
+            }
         }
 
         private void NotifyDatabaseChanged(string accountId, string relativePath, string sourcePath)
@@ -195,6 +210,15 @@ namespace WeChatSync
                 {
                     return;
                 }
+                if (FileSyncPlanner.IsMirrorExcluded(relativePath))
+                {
+                    // db_storage/cache：不进镜像；db_storage 事件触发行级同步
+                    if (FileSyncPlanner.IsDatabaseSyncCandidate(relativePath))
+                    {
+                        NotifyDatabaseChanged(account.Wxid, relativePath, fullPath);
+                    }
+                    return;
+                }
 
                 var info = new FileInfo(fullPath);
                 var item = new UploadItem
@@ -205,11 +229,6 @@ namespace WeChatSync
                     ContentKind = FileSyncPlanner.InferContentKind(relativePath)
                 };
                 _queue.Enqueue(item);
-
-                if (FileSyncPlanner.IsDatabaseSyncCandidate(relativePath))
-                {
-                    NotifyDatabaseChanged(account.Wxid, relativePath, fullPath);
-                }
             }
             catch (Exception ex)
             {

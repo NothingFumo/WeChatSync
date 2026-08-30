@@ -12,6 +12,9 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.post
 import io.ktor.utils.io.core.readBytes
 import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
@@ -19,6 +22,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.createDirectories
 import kotlin.io.path.outputStream
 
@@ -42,6 +46,9 @@ fun Route.fileSyncRoutes(
     layout: StorageLayout,
 ) {
     val log = LoggerFactory.getLogger("FileSyncRoutes")
+    // 每 uploadId 一把组装锁(客户端串行传片,锁仅防并发到达)
+    val chunkLocks = ConcurrentHashMap<String, Mutex>()
+    val uploadsDir = layout.dataDir.resolve("uploads")
 
     post("/files") {
         val account = call.request.header("X-Account")?.trim().orEmpty()
@@ -59,6 +66,78 @@ fun Route.fileSyncRoutes(
         val expectedSha = call.request.header("X-Sha256")?.trim()?.lowercase().orEmpty()
         val mtime = runCatching { call.request.header("X-Mtime")?.let(Instant::parse) }.getOrNull()
 
+        // ---- 分片模式(X-Upload-Id 存在时)----
+        val uploadId = call.request.header("X-Upload-Id")?.trim()
+        if (!uploadId.isNullOrEmpty()) {
+            val chunkIndex = call.request.header("X-Chunk-Index")?.trim()?.toIntOrNull()
+            val chunkTotal = call.request.header("X-Chunk-Total")?.trim()?.toIntOrNull()
+            if (chunkIndex == null || chunkTotal == null || chunkIndex < 0 || chunkTotal <= 0 || chunkIndex >= chunkTotal) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("分片索引或总数非法"))
+                return@post
+            }
+            if (chunkIndex >= 4096) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("分片数超限"))
+                return@post
+            }
+            val lock = chunkLocks.computeIfAbsent(uploadId) { Mutex() }
+            lock.withLock {
+                val chunkDir = uploadsDir.resolve(uploadId)
+                chunkDir.createDirectories()
+                val partFile = chunkDir.resolve("$chunkIndex.part")
+                var partSize = 0L
+                partFile.outputStream().use { out ->
+                    val channel = call.receiveChannel()
+                    while (!channel.isClosedForRead) {
+                        val packet = channel.readRemaining(64 * 1024) ?: break
+                        val chunk = packet.readBytes()
+                        if (chunk.isEmpty()) break
+                        out.write(chunk)
+                        partSize += chunk.size
+                    }
+                }
+                log.info("分片落片 uploadId={} index={}/{} size={}", uploadId, chunkIndex, chunkTotal, partSize)
+
+                if (chunkIndex != chunkTotal - 1) {
+                    call.respond(HttpStatusCode.Accepted, ChunkAccepted(uploadId, chunkIndex))
+                    return@post
+                }
+
+                // ---- 末片:按序组装 + SHA-256 校验 + 落最终目标(含 keys 转存)----
+                val missing = (0 until chunkTotal).firstOrNull { !Files.isRegularFile(chunkDir.resolve("$it.part")) }
+                if (missing != null) {
+                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("分片缺失 index=$missing"))
+                    return@post
+                }
+                target.parent?.createDirectories()
+                val tmp = target.resolveSibling("${target.fileName}.assembling")
+                var totalSize = 0L
+                tmp.outputStream().use { out ->
+                    for (i in 0 until chunkTotal) {
+                        Files.copy(chunkDir.resolve("$i.part"), out)
+                        totalSize += Files.size(chunkDir.resolve("$i.part"))
+                    }
+                }
+                val actualSha = sha256Of(tmp)
+                if (expectedSha.isNotEmpty() && !MessageDigest.isEqual(expectedSha.toByteArray(), actualSha.toByteArray())) {
+                    Files.deleteIfExists(tmp)
+                    runCatching { deleteRecursively(chunkDir) }
+                    chunkLocks.remove(uploadId)
+                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("SHA-256 校验失败,期望 $expectedSha,实际 $actualSha"))
+                    return@post
+                }
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                if (mtime != null) {
+                    runCatching { Files.setLastModifiedTime(target, FileTime.from(mtime)) }
+                }
+                runCatching { deleteRecursively(chunkDir) }
+                chunkLocks.remove(uploadId)
+                log.info("分片组装完成 uploadId={} chunks={} target={} size={}", uploadId, chunkTotal, relPath, totalSize)
+                call.respond(HttpStatusCode.Created, FileUploadResponse(relPath, totalSize, actualSha))
+            }
+            return@post
+        }
+
+        // ---- 整文件模式 ----
         target.parent?.createDirectories()
 
         // 流式落盘 + 边写边算 SHA-256,内存 O(64KB)
@@ -110,3 +189,26 @@ private fun resolveTarget(layout: StorageLayout, account: String, relPath: Strin
     for (seg in parts) target = target.resolve(seg)
     return target.normalize().takeIf { it.startsWith(layout.mirrorDir(account)) }
 }
+
+private fun sha256Of(path: Path): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    Files.newInputStream(path).use { ins ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = ins.read(buf)
+            if (n <= 0) break
+            digest.update(buf, 0, n)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun deleteRecursively(dir: Path) {
+    if (!Files.isDirectory(dir)) return
+    Files.walk(dir).use { s ->
+        s.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+    }
+}
+
+@Serializable
+data class ChunkAccepted(val uploadId: String, val chunkIndex: Int)

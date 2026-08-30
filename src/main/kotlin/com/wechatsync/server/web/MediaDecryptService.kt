@@ -52,21 +52,19 @@ class MediaDecryptService(private val cacheRoot: Path) {
                     data
                 },
                 executor,
-            )
+            ).whenComplete { _, _ -> inFlight.remove(key) }
         }
         return try {
             future.get(30, TimeUnit.SECONDS)
         } catch (e: Exception) {
             log.warn("图片解密等待超时 wxid={} md5={}: {}", wxid, md5, e.message)
-            inFlight.remove(key)
             null
-        } finally {
-            // 完成后清理单飞条目(下一个未命中重新解密;缓存已写,后续走缓存)
-            if (future.isDone) inFlight.remove(key, future)
         }
     }
 
-    fun cacheFile(wxid: String, md5: String): Path = cacheRoot.resolve(wxid).resolve("$md5.img")
+    fun cacheFile(wxid: String, md5: String): Path =
+        if (com.wechatsync.server.storage.StorageLayout.MD5_PATTERN.matches(md5)) cacheRoot.resolve(wxid).resolve("$md5.img")
+        else cacheRoot.resolve(wxid).resolve("invalid.img")
 
     fun close() {
         executor.shutdownNow()

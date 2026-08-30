@@ -18,6 +18,19 @@ class StorageLayout(val dataDir: Path) {
 
     val accountsDir: Path = dataDir.resolve("accounts")
 
+    companion object {
+        /** 账号标识白名单:字母数字下划线连字符,拒绝路径分隔符/点/盘符 */
+        val ACCOUNT_PATTERN = Regex("^[0-9a-zA-Z_-]{1,64}$")
+
+        /** 媒体 md5 白名单:32 位小写 hex */
+        val MD5_PATTERN = Regex("^[0-9a-f]{32}$")
+
+        /** 分片上传 ID 白名单 */
+        val UPLOAD_ID_PATTERN = Regex("^[0-9a-zA-Z_-]{1,64}$")
+
+        fun isValidAccount(wxid: String): Boolean = ACCOUNT_PATTERN.matches(wxid)
+    }
+
     fun accountDir(wxid: String): Path = accountsDir.resolve(wxid)
 
     /** 文件镜像根:镜像相对路径直接 resolve 到此目录下 */

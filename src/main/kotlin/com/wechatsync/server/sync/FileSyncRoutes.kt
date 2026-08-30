@@ -49,12 +49,29 @@ fun Route.fileSyncRoutes(
     // 每 uploadId 一把组装锁(客户端串行传片,锁仅防并发到达)
     val chunkLocks = ConcurrentHashMap<String, Mutex>()
     val uploadsDir = layout.dataDir.resolve("uploads")
+    // 启动清理:超过 24 小时未完成的分片目录(客户端中途放弃的残留)
+    runCatching {
+        if (Files.isDirectory(uploadsDir)) {
+            Files.list(uploadsDir).use { s ->
+                s.filter { Files.isDirectory(it) }.forEach { dir ->
+                    runCatching {
+                        val age = System.currentTimeMillis() - Files.getLastModifiedTime(dir).toMillis()
+                        if (age > 24 * 3600_000L) deleteRecursively(dir)
+                    }
+                }
+            }
+        }
+    }
 
     post("/files") {
         val account = call.request.header("X-Account")?.trim().orEmpty()
         val relPath = call.request.header("X-Path")?.trim().orEmpty()
         if (account.isEmpty() || relPath.isEmpty()) {
             call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 X-Account 或 X-Path"))
+            return@post
+        }
+        if (!StorageLayout.isValidAccount(account)) {
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法账号标识"))
             return@post
         }
         val target = resolveTarget(layout, account, relPath)
@@ -69,6 +86,10 @@ fun Route.fileSyncRoutes(
         // ---- 分片模式(X-Upload-Id 存在时)----
         val uploadId = call.request.header("X-Upload-Id")?.trim()
         if (!uploadId.isNullOrEmpty()) {
+            if (!StorageLayout.UPLOAD_ID_PATTERN.matches(uploadId)) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法分片上传 ID"))
+                return@post
+            }
             val chunkIndex = call.request.header("X-Chunk-Index")?.trim()?.toIntOrNull()
             val chunkTotal = call.request.header("X-Chunk-Total")?.trim()?.toIntOrNull()
             if (chunkIndex == null || chunkTotal == null || chunkIndex < 0 || chunkTotal <= 0 || chunkIndex >= chunkTotal) {
@@ -81,7 +102,11 @@ fun Route.fileSyncRoutes(
             }
             val lock = chunkLocks.computeIfAbsent(uploadId) { Mutex() }
             lock.withLock {
-                val chunkDir = uploadsDir.resolve(uploadId)
+                val chunkDir = uploadsDir.resolve(uploadId).normalize()
+                if (!chunkDir.startsWith(uploadsDir.normalize())) {
+                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法分片路径"))
+                    return@post
+                }
                 chunkDir.createDirectories()
                 val partFile = chunkDir.resolve("$chunkIndex.part")
                 var partSize = 0L
@@ -91,8 +116,12 @@ fun Route.fileSyncRoutes(
                         val packet = channel.readRemaining(64 * 1024) ?: break
                         val chunk = packet.readBytes()
                         if (chunk.isEmpty()) break
-                        out.write(chunk)
                         partSize += chunk.size
+                        if (partSize > MAX_CHUNK_SIZE) {
+                            out.flush()
+                            throw TooLargeBodyException("分片超过上限")
+                        }
+                        out.write(chunk)
                     }
                 }
                 log.info("分片落片 uploadId={} index={}/{} size={}", uploadId, chunkIndex, chunkTotal, partSize)
@@ -109,7 +138,7 @@ fun Route.fileSyncRoutes(
                     return@post
                 }
                 target.parent?.createDirectories()
-                val tmp = target.resolveSibling("${target.fileName}.assembling")
+                val tmp = target.resolveSibling("${target.fileName}.assembling.${java.util.UUID.randomUUID()}")
                 var totalSize = 0L
                 tmp.outputStream().use { out ->
                     for (i in 0 until chunkTotal) {
@@ -142,7 +171,7 @@ fun Route.fileSyncRoutes(
 
         // 流式落盘 + 边写边算 SHA-256,内存 O(64KB)
         val digest = MessageDigest.getInstance("SHA-256")
-        val tmp = target.resolveSibling("${target.fileName}.uploading")
+        val tmp = target.resolveSibling("${target.fileName}.uploading.${java.util.UUID.randomUUID()}")
         var size = 0L
         tmp.outputStream().use { out ->
             val channel = call.receiveChannel()
@@ -153,6 +182,10 @@ fun Route.fileSyncRoutes(
                 out.write(chunk)
                 digest.update(chunk)
                 size += chunk.size
+                if (size > MAX_FILE_SIZE) {
+                    out.flush()
+                    throw TooLargeBodyException("文件超过上限")
+                }
             }
         }
         val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
@@ -180,6 +213,7 @@ private fun resolveTarget(layout: StorageLayout, account: String, relPath: Strin
     if (parts.any { it == ".." || it.isEmpty() || it == "." }) return null
 
     if (parts.size >= 3 && parts[0] == "keys") {
+        if (!StorageLayout.isValidAccount(parts[1])) return null
         val dir = layout.keysDir(parts[1])
         var target = dir
         for (seg in parts.subList(2, parts.size)) target = target.resolve(seg)
@@ -212,3 +246,9 @@ private fun deleteRecursively(dir: Path) {
 
 @Serializable
 data class ChunkAccepted(val uploadId: String, val chunkIndex: Int)
+
+private const val MAX_FILE_SIZE = 2L * 1024 * 1024 * 1024   // 整文件上限 2GB
+private const val MAX_CHUNK_SIZE = 256L * 1024 * 1024       // 单片上限 256MB
+
+/** 请求体超限:由 StatusPages 转为 413 */
+class TooLargeBodyException(message: String) : RuntimeException(message)

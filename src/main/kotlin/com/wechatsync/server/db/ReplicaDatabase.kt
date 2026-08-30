@@ -30,7 +30,7 @@ class ReplicaDatabase private constructor(
 
     private fun connect(): Connection {
         dbPath.parent?.toFile()?.mkdirs()
-        return DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}")
+        return DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}?busy_timeout=30000")
     }
 
     /**
@@ -40,6 +40,14 @@ class ReplicaDatabase private constructor(
      */
     fun applyBatch(schemaSqls: List<String>, rows: List<SyncedRow>): Int {
         if (rows.isEmpty() && schemaSqls.isEmpty()) return 0
+        // 同库串行化:避免并发写事务互相锁库(SQLITE_BUSY)
+        val lock = pathLocks.computeIfAbsent(dbPath.toString()) { Any() }
+        return synchronized(lock) {
+            doApplyBatch(schemaSqls, rows)
+        }
+    }
+
+    private fun doApplyBatch(schemaSqls: List<String>, rows: List<SyncedRow>): Int {
         return connect().use { conn ->
             conn.autoCommit = false
             try {
@@ -103,6 +111,7 @@ class ReplicaDatabase private constructor(
     private fun ensureMetaTable(conn: Connection) {
         conn.createStatement().use {
             it.execute("CREATE TABLE IF NOT EXISTS _sync_meta (key TEXT PRIMARY KEY, value TEXT)")
+            runCatching { it.execute("PRAGMA journal_mode=WAL") }
         }
     }
 
@@ -158,6 +167,8 @@ class ReplicaDatabase private constructor(
     private fun metaKey(table: String, rowId: Long) = "row:$table:$rowId"
 
     companion object {
+        private val pathLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
         fun open(dbPath: Path): ReplicaDatabase = ReplicaDatabase(dbPath)
     }
 }

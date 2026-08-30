@@ -21,6 +21,8 @@ data class ServerConfig(
     val host: String,
     val dataDir: Path,
     val syncToken: String,
+    /** 本次启动是否新生成 token(仅首次打印) */
+    val syncTokenFresh: Boolean = false,
 ) {
     val propertiesFile: Path = dataDir.resolve("server.properties")
 
@@ -58,13 +60,16 @@ data class ServerConfig(
             val dataDir = Path.of(env["WECHATSYNC_DATA_DIR"]?.takeIf { it.isNotBlank() } ?: "data")
                 .toAbsolutePath()
             dataDir.createDirectories()
+            restrictDirectoryAccess(dataDir)
 
             val cfg = ServerConfig(port = port, host = host, dataDir = dataDir, syncToken = "")
             val props = cfg.props()
 
-            val token = env["WECHATSYNC_SERVER_TOKEN"]?.takeIf { it.isNotBlank() }
-                ?: props.getProperty("syncToken")
+            val tokenFromEnv = env["WECHATSYNC_SERVER_TOKEN"]?.takeIf { it.isNotBlank() }
+            val existingToken = props.getProperty("syncToken")
+            val token = tokenFromEnv ?: existingToken
                 ?: generateToken(48).also { props.setProperty("syncToken", it) }
+            val tokenFresh = tokenFromEnv == null && existingToken == null
 
             // 首次启动且未设置管理密码:生成一次性 setup token
             if (props.getProperty("adminPasswordHash") == null && props.getProperty("setupToken") == null) {
@@ -72,7 +77,7 @@ data class ServerConfig(
             }
             cfg.persist()
 
-            return cfg.copy(syncToken = token)
+            return cfg.copy(syncToken = token, syncTokenFresh = tokenFresh)
         }
 
         fun generateToken(bytes: Int): String {
@@ -80,5 +85,21 @@ data class ServerConfig(
             random.nextBytes(buf)
             return buf.joinToString("") { "%02x".format(it) }
         }
+    }
+}
+
+/** 数据目录收紧为仅当前用户可访问(Windows ACL;其他平台忽略) */
+private fun restrictDirectoryAccess(dir: Path) {
+    runCatching {
+        val view = Files.getFileAttributeView(dir, java.nio.file.attribute.AclFileAttributeView::class.java)
+        val owner = view.owner
+        val entries = listOf(
+            java.nio.file.attribute.AclEntry.newBuilder()
+                .setType(java.nio.file.attribute.AclEntryType.ALLOW)
+                .setPrincipal(owner)
+                .setPermissions(java.nio.file.attribute.AclEntryPermission.values().toSet())
+                .build()
+        )
+        view.acl = entries
     }
 }

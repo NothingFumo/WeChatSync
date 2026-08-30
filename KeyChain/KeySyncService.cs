@@ -46,6 +46,10 @@ namespace WeChatSync.KeyChain
             {
                 return;
             }
+            if (HasVersionWithSameKey(key))
+            {
+                return; // 同 dbKey 已上传过（dbKey 生成后不变），不重复
+            }
 
             try
             {
@@ -83,6 +87,31 @@ namespace WeChatSync.KeyChain
             {
 
             }
+        }
+
+        /// <summary>本地版本目录中是否已存在同 dbKey 的版本文件（失效重提取会拿到相同 key，去重避免重复上传）。</summary>
+        private bool HasVersionWithSameKey(WeChatKeyResult key)
+        {
+            try
+            {
+                var directory = Path.Combine(_config.KeyVersionDirectory, key.WxId);
+                if (!Directory.Exists(directory))
+                {
+                    return false;
+                }
+                var marker = "dbKey:" + key.DbKey;
+                foreach (var file in Directory.GetFiles(directory, "*.txt"))
+                {
+                    if (File.ReadAllText(file).Contains(marker))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
         }
 
         public void Dispose()

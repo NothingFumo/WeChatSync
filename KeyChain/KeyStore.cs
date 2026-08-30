@@ -171,7 +171,7 @@ namespace WeChatSync.KeyChain
                             ImageXorKey = ReadJsonString(json, "imageXorKey"),
                             ImageAesKey = ReadJsonString(json, "imageAesKey"),
                             DataPath = ReadJsonString(json, "dataPath"),
-                            ExtractedAtUtc = DateTime.UtcNow
+                            ExtractedAtUtc = ParseUtc(ReadJsonString(json, "extractedAtUtc"))
                         };
                         lock (_syncRoot)
                         {
@@ -207,6 +207,15 @@ namespace WeChatSync.KeyChain
                 return null;
             }
             return json.Substring(start, end - start);
+        }
+
+        private static DateTime ParseUtc(string value)
+        {
+            DateTime parsed;
+            return DateTime.TryParse(value, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out parsed)
+                ? parsed
+                : DateTime.UtcNow;
         }
 
         private static string JsonEscape(string value)

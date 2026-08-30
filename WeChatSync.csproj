@@ -50,12 +50,20 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="AccountDiscovery.cs" />
     <Compile Include="AppServices.cs" />
+    <Compile Include="FileMirrorService.cs" />
+    <Compile Include="FileSyncPlanner.cs" />
     <Compile Include="KeyChain\KeyStore.cs" />
+    <Compile Include="KeyChain\KeySyncService.cs" />
     <Compile Include="KeyChain\WeChatKeyExtractor.cs" />
     <Compile Include="Log.cs" />
+    <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="SyncCheckpointStore.cs" />
     <Compile Include="SyncConfig.cs" />
+    <Compile Include="UploadClient.cs" />
+    <Compile Include="UploadQueue.cs" />
   </ItemGroup>
 
   <ItemGroup>

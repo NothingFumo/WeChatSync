@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace WeChatSync
+{
+    /// <summary>
+    /// 并发上传队列：同路径去重合并（同目录突发只保留最新），
+    /// 上传成功后回调推进 checkpoint，失败按重试间隔无限重试。
+    /// 大量小文件场景：并发上限由配置控制，突发文件按路径去重后由
+    /// 固定数量 worker 消化，避免连接数与磁盘压力失控。
+    /// </summary>
+    public sealed class UploadQueue : IDisposable
+    {
+        private readonly IUploadClient _client;
+        private readonly SyncCheckpointStore _checkpoint;
+        private readonly int _concurrency;
+        private readonly TimeSpan _retryDelay;
+        private readonly BlockingCollection<UploadItem> _pending = new BlockingCollection<UploadItem>();
+        private readonly object _syncRoot = new object();
+        private readonly Dictionary<string, UploadItem> _known = new Dictionary<string, UploadItem>(StringComparer.OrdinalIgnoreCase);
+        private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private readonly List<Task> _workers = new List<Task>();
+
+        public UploadQueue(IUploadClient client, SyncCheckpointStore checkpoint, int concurrency, TimeSpan retryDelay)
+        {
+            _client = client;
+            _checkpoint = checkpoint;
+            _concurrency = Math.Max(1, concurrency);
+            _retryDelay = retryDelay;
+        }
+
+        /// <summary>入队；同账号同相对路径的待处理项被替换为最新状态。</summary>
+        public void Enqueue(UploadItem item)
+        {
+            if (item == null || string.IsNullOrEmpty(item.SourcePath) || string.IsNullOrEmpty(item.RelativePath))
+            {
+                return;
+            }
+
+            var key = GetKey(item);
+            lock (_syncRoot)
+            {
+                UploadItem existing;
+                if (_known.TryGetValue(key, out existing))
+                {
+                    _known[key] = item; // 突发合并：以最新文件状态为准
+                }
+                else
+                {
+                    _known[key] = item;
+                    _pending.Add(item);
+                }
+            }
+        }
+
+        public void Start()
+        {
+            for (var i = 0; i < _concurrency; i++)
+            {
+                _workers.Add(Task.Run(() => WorkerLoop()));
+            }
+            Log.Info("上传队列已启动, 并发=" + _concurrency);
+        }
+
+        private async Task WorkerLoop()
+        {
+            var token = _cancellation.Token;
+            foreach (var item in _pending.GetConsumingEnumerable(token))
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        if (await _client.UploadAsync(item, token).ConfigureAwait(false))
+                        {
+                            // 仅服务端确认（2xx）后推进 checkpoint
+                            if (_checkpoint != null && item.UploadedLength >= 0)
+                            {
+                                _checkpoint.MarkUploaded(
+                                    FileSyncPlanner.GetCheckpointKey(item.AccountId, item.RelativePath),
+                                    item.UploadedLength,
+                                    item.UploadedLastWriteUtc);
+                            }
+                            RemoveKnown(item);
+                            break;
+                        }
+                        Log.Warn(string.Format("上传失败(非2xx): {0}/{1}", item.AccountId, item.RelativePath));
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn(string.Format("上传异常: {0}/{1}: {2}", item.AccountId, item.RelativePath, ex.Message));
+                    }
+
+                    try
+                    {
+                        await Task.Delay(_retryDelay, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        private void RemoveKnown(UploadItem item)
+        {
+            lock (_syncRoot)
+            {
+                _known.Remove(GetKey(item));
+            }
+        }
+
+        private static string GetKey(UploadItem item)
+        {
+            return item.AccountId + "|" + (item.RelativePath ?? string.Empty).Replace('\\', '/');
+        }
+
+        public int PendingCount
+        {
+            get { return _pending.Count; }
+        }
+
+        public void Dispose()
+        {
+            _cancellation.Cancel();
+            try
+            {
+                Task.WaitAll(_workers.ToArray(), TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                // 取消时 worker 可能抛出
+            }
+            _pending.Dispose();
+            _cancellation.Dispose();
+        }
+    }
+}

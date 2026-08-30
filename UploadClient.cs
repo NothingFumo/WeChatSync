@@ -1,0 +1,146 @@
+using System;
+using System.Globalization;
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace WeChatSync
+{
+    /// <summary>文件上传客户端抽象，便于测试注入。</summary>
+    public interface IUploadClient
+    {
+        Task<bool> UploadAsync(UploadItem item, CancellationToken cancellationToken);
+    }
+
+    /// <summary>行级同步客户端抽象。</summary>
+    public interface IDatabaseSyncClient
+    {
+        Task<bool> UploadDatabaseChangesAsync(DatabaseSyncItem item, CancellationToken cancellationToken);
+    }
+
+    /// <summary>
+    /// 服务器契约客户端：
+    /// POST /api/sync/files（octet-stream + X-* 头，sha256 供服务端校验落盘）
+    /// POST /api/sync/database-changes（JSON 载荷，batchId/highWatermark 幂等）
+    /// 可选 Bearer。数据库文件与密钥文件均走 files 端点原样上传。
+    /// </summary>
+    public sealed class HttpUploadClient : IUploadClient, IDatabaseSyncClient, IDisposable
+    {
+        private readonly HttpClient _httpClient;
+        private readonly Uri _uploadUri;
+        private readonly Uri _databaseChangesUri;
+        private readonly string _clientMachineId;
+        private readonly string _serverAuthToken;
+        private bool _disposeClient;
+
+        public HttpUploadClient(string serverBaseUrl, TimeSpan timeout)
+            : this(new HttpClient(), serverBaseUrl, timeout)
+        {
+            _disposeClient = true;
+        }
+
+        public HttpUploadClient(HttpClient httpClient, string serverBaseUrl, TimeSpan timeout, string clientMachineId = null, string serverAuthToken = null)
+        {
+            if (httpClient == null) throw new ArgumentNullException("httpClient");
+            if (string.IsNullOrWhiteSpace(serverBaseUrl)) throw new ArgumentException("Server base URL is required.", "serverBaseUrl");
+
+            _httpClient = httpClient;
+            _httpClient.Timeout = timeout;
+            var baseUrl = serverBaseUrl.TrimEnd('/');
+            _uploadUri = new Uri(baseUrl + "/api/sync/files");
+            _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
+            _clientMachineId = string.IsNullOrWhiteSpace(clientMachineId) ? Environment.MachineName : clientMachineId.Trim();
+            _serverAuthToken = string.IsNullOrWhiteSpace(serverAuthToken) ? string.Empty : serverAuthToken.Trim();
+        }
+
+        public async Task<bool> UploadAsync(UploadItem item, CancellationToken cancellationToken)
+        {
+            if (item == null) throw new ArgumentNullException("item");
+            if (!File.Exists(item.SourcePath)) return false;
+
+            var file = new FileInfo(item.SourcePath);
+            item.UploadedLength = file.Length;
+            item.UploadedLastWriteUtc = file.LastWriteTimeUtc;
+
+            var sha256 = ComputeSha256(item.SourcePath);
+
+            // 微信仍可能写入；允许共享读，避免短暂占用导致整轮同步失败
+            using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var content = new StreamContent(stream))
+            {
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+                // header 名称与服务端 /api/sync/files 轻量协议对齐；body 只承载原始文件内容
+                content.Headers.Add("X-Account-Id", item.AccountId ?? string.Empty);
+                content.Headers.Add("X-Client-Machine-Id", _clientMachineId);
+                content.Headers.Add("X-Relative-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
+                content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
+                content.Headers.Add("X-Size", file.Length.ToString(CultureInfo.InvariantCulture));
+                content.Headers.Add("X-Sha256", sha256);
+                content.Headers.Add("X-Last-Write-Time-Utc", file.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));
+
+                using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
+                {
+                    request.Content = content;
+                    ApplyAuthHeader(request);
+                    using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                    {
+                        return response.IsSuccessStatusCode;
+                    }
+                }
+            }
+        }
+
+        public async Task<bool> UploadDatabaseChangesAsync(DatabaseSyncItem item, CancellationToken cancellationToken)
+        {
+            if (item == null) throw new ArgumentNullException("item");
+
+            var json = DatabaseSyncPayload.Build(item);
+            using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+            using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
+            {
+                request.Content = content;
+                ApplyAuthHeader(request);
+                using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                {
+                    return response.IsSuccessStatusCode;
+                }
+            }
+        }
+
+        private void ApplyAuthHeader(HttpRequestMessage request)
+        {
+            if (request == null || string.IsNullOrWhiteSpace(_serverAuthToken)) return;
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _serverAuthToken);
+        }
+
+        /// <summary>sha256 是服务端确认"原样保存"的边界：服务端对落盘内容重算，不匹配则拒绝。</summary>
+        private static string ComputeSha256(string path)
+        {
+            using (var sha = SHA256.Create())
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                var bytes = sha.ComputeHash(stream);
+                var builder = new StringBuilder(bytes.Length * 2);
+                foreach (var b in bytes)
+                {
+                    builder.Append(b.ToString("x2", CultureInfo.InvariantCulture));
+                }
+                return builder.ToString();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposeClient)
+            {
+                _httpClient.Dispose();
+                _disposeClient = false;
+            }
+        }
+    }
+}

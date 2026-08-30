@@ -1,0 +1,124 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+
+namespace WeChatSync
+{
+    /// <summary>
+    /// 文件同步 checkpoint：Length + LastWriteTimeUtc 双因子，仅在上传成功（2xx）后推进。
+    /// 持久化格式：Length\tLastWriteUtcTicks\tCheckpointKey（每行一个文件）。
+    /// </summary>
+    public sealed class SyncCheckpointStore
+    {
+        private readonly object _syncRoot = new object();
+        private readonly string _path;
+        private Dictionary<string, CheckpointEntry> _entries;
+
+        private sealed class CheckpointEntry
+        {
+            public long Length;
+            public long LastWriteUtcTicks;
+        }
+
+        public SyncCheckpointStore(string path)
+        {
+            _path = path;
+            Load();
+        }
+
+        public bool IsUpToDate(string key, long length, DateTime lastWriteUtc)
+        {
+            lock (_syncRoot)
+            {
+                CheckpointEntry entry;
+                return _entries.TryGetValue(key, out entry)
+                       && entry.Length == length
+                       && entry.LastWriteUtcTicks == lastWriteUtc.Ticks;
+            }
+        }
+
+        /// <summary>服务端确认成功后推进 checkpoint。</summary>
+        public void MarkUploaded(string key, long length, DateTime lastWriteUtc)
+        {
+            lock (_syncRoot)
+            {
+                _entries[key] = new CheckpointEntry
+                {
+                    Length = length,
+                    LastWriteUtcTicks = lastWriteUtc.Ticks
+                };
+                Persist();
+            }
+        }
+
+        private void Load()
+        {
+            var entries = new Dictionary<string, CheckpointEntry>(StringComparer.Ordinal);
+            try
+            {
+                if (!File.Exists(_path))
+                {
+                    _entries = entries;
+                    return;
+                }
+                foreach (var line in File.ReadAllLines(_path))
+                {
+                    if (string.IsNullOrEmpty(line)) continue;
+                    var parts = line.Split('\t');
+                    if (parts.Length != 3) continue;
+                    long length;
+                    long ticks;
+                    if (!long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out length)
+                        || !long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks))
+                    {
+                        continue;
+                    }
+                    entries[parts[2]] = new CheckpointEntry { Length = length, LastWriteUtcTicks = ticks };
+                }
+            }
+            catch
+            {
+                // checkpoint 损坏时从空开始，全量重扫兜底
+            }
+            _entries = entries;
+        }
+
+        private void Persist()
+        {
+            try
+            {
+                var directory = Path.GetDirectoryName(_path);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
+                var builder = new StringBuilder(_entries.Count * 64);
+                foreach (var pair in _entries)
+                {
+                    builder.Append(pair.Value.Length.ToString(CultureInfo.InvariantCulture));
+                    builder.Append('\t');
+                    builder.Append(pair.Value.LastWriteUtcTicks.ToString(CultureInfo.InvariantCulture));
+                    builder.Append('\t');
+                    builder.Append(pair.Key);
+                    builder.Append('\n');
+                }
+
+                // 临时文件 + 原子替换，避免写一半崩溃损坏 checkpoint
+                var tempPath = _path + ".tmp";
+                File.WriteAllText(tempPath, builder.ToString());
+                if (File.Exists(_path))
+                {
+                    File.Delete(_path);
+                }
+                File.Move(tempPath, _path);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("checkpoint 持久化失败: " + ex.Message);
+            }
+        }
+    }
+}

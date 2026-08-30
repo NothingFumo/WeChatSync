@@ -60,13 +60,10 @@
     <Compile Include="Log.cs" />
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
-    <Compile Include="RowSync\AntiRevokeDeployer.cs" />
-    <Compile Include="RowSync\WcdbAuthServer.cs" />
-    <Compile Include="RowSync\WcdbConnection.cs" />
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />
     <Compile Include="RowSync\DatabaseRowReader.cs" />
     <Compile Include="RowSync\DatabaseSyncService.cs" />
-    <Compile Include="RowSync\WcdbInterop.cs" />
+    <Compile Include="RowSync\WcsInterop.cs" />
     <Compile Include="SyncCheckpointStore.cs" />
     <Compile Include="SyncConfig.cs" />
     <Compile Include="UploadClient.cs" />
@@ -78,6 +75,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="Resources\wcs_native.dll">
+      <Link>wcs_native.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Content Include="Resources\WCDB.dll">
       <Link>WCDB.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

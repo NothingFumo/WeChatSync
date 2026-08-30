@@ -18,8 +18,12 @@ namespace WeChatSync.RowSync
     {
         private const string DllName = "sqlcipher.dll";
 
+
         [DllImport(DllName, EntryPoint = "wcdb_init", CallingConvention = CallingConvention.Cdecl)]
         public static extern int WcdbInit();
+
+        [DllImport(DllName, EntryPoint = "wcdb_authenticate", CallingConvention = CallingConvention.Cdecl)]
+        public static extern int WcdbAuthenticate(byte[] token, int port, long issuedAtMs);
 
         [DllImport(DllName, EntryPoint = "wcdb_shutdown", CallingConvention = CallingConvention.Cdecl)]
         public static extern int WcdbShutdown();

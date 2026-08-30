@@ -60,6 +60,9 @@
     <Compile Include="Log.cs" />
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="RowSync\AntiRevokeDeployer.cs" />
+    <Compile Include="RowSync\WcdbAuthServer.cs" />
+    <Compile Include="RowSync\WcdbConnection.cs" />
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />
     <Compile Include="RowSync\DatabaseRowReader.cs" />
     <Compile Include="RowSync\DatabaseSyncService.cs" />

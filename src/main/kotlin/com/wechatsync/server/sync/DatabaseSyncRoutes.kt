@@ -60,7 +60,7 @@ fun Route.databaseSyncRoutes(
         val db = ReplicaDatabase.open(dbPath)
         val applied = db.applyBatch(
             schemaSqls = body.schema,
-            rows = body.rows.map { SyncedRow(it.tableName, it.rowId, it.values.toJdbcMap()) },
+            rows = body.rows.map { SyncedRow(it.tableName(), it.rowId(), it.values.toJdbcMap()) },
         )
 
         if (!body.hasMoreRows && (body.rowReadStatus == "error")) {
@@ -93,8 +93,16 @@ data class DatabaseChangesRequest(
 data class SyncedRowDto(
     val tableName: String = "",
     val rowId: Long = 0,
+    /** 客户端别名:rows[].table */
+    val table: String? = null,
+    /** 客户端别名:rows[].rowid */
+    val rowid: Long? = null,
     val values: Map<String, JsonElement> = emptyMap(),
-)
+) {
+    fun tableName(): String = tableName.ifEmpty { table.orEmpty() }
+
+    fun rowId(): Long = if (rowId != 0L) rowId else rowid ?: 0L
+}
 
 @Serializable
 data class RowWatermarkDto(

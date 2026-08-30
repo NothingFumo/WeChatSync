@@ -1,4 +1,5 @@
 using System;
+using WeChatSync.KeyChain;
 
 namespace WeChatSync
 {
@@ -7,7 +8,8 @@ namespace WeChatSync
     /// </summary>
     internal sealed class AppServices : IDisposable
     {
-        private readonly SyncConfig _config;
+               private readonly SyncConfig _config;
+        private KeyStore _keyStore;
 
         public AppServices(SyncConfig config)
         {
@@ -16,11 +18,17 @@ namespace WeChatSync
 
         public void Start()
         {
-            Log.Info("服务组件尚未装配（骨架阶段）");
+                        _keyStore = new KeyStore(_config);
+            _keyStore.Start();
         }
 
         public void Dispose()
-        {
+               {
+            if (_keyStore != null)
+            {
+                _keyStore.Dispose();
+                _keyStore = null;
+            }
         }
     }
 }

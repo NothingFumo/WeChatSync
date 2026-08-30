@@ -113,8 +113,8 @@ namespace WeChatSync.KeyChain
                     consecutiveFailures++;
                 }
 
-                // 提取失败（版本不兼容等）退避，恢复后回正常周期
-                var interval = consecutiveFailures >= 3
+                // 提取失败（版本不兼容等）立即退避 5min——短间隔全量重试（读 175MB 模块）无意义
+                var interval = consecutiveFailures > 0
                     ? TimeSpan.FromMinutes(5)
                     : _config.KeyRefreshInterval;
                 try
@@ -130,10 +130,28 @@ namespace WeChatSync.KeyChain
 
         private bool HasAllKeys()
         {
+            // 按已发现账号全集检查：单账号失效即缺；多账号下任一账号缺 key 都需提取
+            var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
+            if (root == null)
+            {
+                return true; // 未定位账号目录不阻塞
+            }
+            var accounts = AccountDiscovery.DiscoverAccounts(root);
+            if (accounts.Count == 0)
+            {
+                return true;
+            }
             lock (_syncRoot)
             {
-                return _byWxid.Count > 0;
+                foreach (var account in accounts)
+                {
+                    if (!_byWxid.ContainsKey(account.Wxid))
+                    {
+                        return false;
+                    }
+                }
             }
+            return true;
         }
 
         /// <summary>

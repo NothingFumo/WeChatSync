@@ -22,8 +22,9 @@ namespace WeChatSync
             "^wxid_[a-z0-9_]+(?:_[a-f0-9]+)?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        // 微信 4.x 机器后缀为 _ 加恰好 4 位 hex（如 _203d）；限制长度避免误剥真实 wxid 后缀
         private static readonly Regex MachineSuffixPattern = new Regex(
-            "_[a-f0-9]+$",
+            "_[a-f0-9]{4}$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         /// <summary>定位 xwechat_files 根目录：配置路径优先，否则全盘受限 BFS 兜底。</summary>

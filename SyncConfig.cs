@@ -12,6 +12,7 @@ namespace WeChatSync
         public SyncConfig()
         {
             RootSearchPath = GetDefaultRootSearchPath();
+            // 默认本地回环明文可接受；远程部署须 HTTPS（Bearer token 明文传输风险）
             ServerBaseUrl = "http://127.0.0.1:5032";
             ServerAuthToken = string.Empty;
             StateDirectory = Path.Combine(
@@ -21,6 +22,7 @@ namespace WeChatSync
             FullScanInterval = TimeSpan.FromMinutes(30);
             RetryDelay = TimeSpan.FromSeconds(15);
             UploadTimeout = TimeSpan.FromSeconds(60);
+            UploadFileTimeout = TimeSpan.FromMinutes(10); // 大媒体单请求（视频 GB 级）需宽松超时
             EnableRealtimeWatch = true;
             DatabaseRowBatchSize = 1000;
             UploadConcurrency = 8;
@@ -37,6 +39,9 @@ namespace WeChatSync
         public TimeSpan FullScanInterval { get; set; }
         public TimeSpan RetryDelay { get; set; }
         public TimeSpan UploadTimeout { get; set; }
+
+        /// <summary>文件镜像上传超时（大媒体用，区别于行级载荷的 UploadTimeout）。</summary>
+        public TimeSpan UploadFileTimeout { get; set; }
         public bool EnableRealtimeWatch { get; set; }
         public int DatabaseRowBatchSize { get; set; }
 

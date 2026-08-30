@@ -35,21 +35,23 @@ namespace WeChatSync
         private readonly Uri _uploadUri;
         private readonly Uri _databaseChangesUri;
         private readonly string _serverAuthToken;
+        private readonly TimeSpan _fileTimeout;
         private bool _disposeClient;
 
-        public HttpUploadClient(string serverBaseUrl, TimeSpan timeout)
-            : this(new HttpClient(), serverBaseUrl, timeout)
+        public HttpUploadClient(string serverBaseUrl, TimeSpan timeout, string serverAuthToken = null, TimeSpan? fileTimeout = null)
+            : this(new HttpClient(), serverBaseUrl, timeout, null, serverAuthToken, fileTimeout)
         {
             _disposeClient = true;
         }
 
-        public HttpUploadClient(HttpClient httpClient, string serverBaseUrl, TimeSpan timeout, string clientMachineId = null, string serverAuthToken = null)
+        public HttpUploadClient(HttpClient httpClient, string serverBaseUrl, TimeSpan timeout, string clientMachineId = null, string serverAuthToken = null, TimeSpan? fileTimeout = null)
         {
             if (httpClient == null) throw new ArgumentNullException("httpClient");
             if (string.IsNullOrWhiteSpace(serverBaseUrl)) throw new ArgumentException("Server base URL is required.", "serverBaseUrl");
 
             _httpClient = httpClient;
             _httpClient.Timeout = timeout;
+            _fileTimeout = fileTimeout ?? timeout;
             var baseUrl = serverBaseUrl.TrimEnd('/');
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
             _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
@@ -75,20 +77,25 @@ namespace WeChatSync
 
         private async Task<bool> UploadWholeAsync(UploadItem item, FileInfo file, string sha256, CancellationToken cancellationToken)
         {
-            // 微信仍可能写入；允许共享读，避免短暂占用导致整轮同步失败
-            using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (var content = new StreamContent(stream))
+            // 大媒体单请求用独立宽松超时（_fileTimeout），避免 60s 全局超时切掉 GB 级上传
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                AddCommonHeaders(content, item, file, sha256);
-
-                using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
+                timeoutCts.CancelAfter(_fileTimeout);
+                // 微信仍可能写入；允许共享读，避免短暂占用导致整轮同步失败
+                using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var content = new StreamContent(stream))
                 {
-                    request.Content = content;
-                    ApplyAuthHeader(request);
-                    using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                    content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                    AddCommonHeaders(content, item, file, sha256);
+
+                    using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
                     {
-                        return response.IsSuccessStatusCode;
+                        request.Content = content;
+                        ApplyAuthHeader(request);
+                        using (var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false))
+                        {
+                            return response.IsSuccessStatusCode;
+                        }
                     }
                 }
             }

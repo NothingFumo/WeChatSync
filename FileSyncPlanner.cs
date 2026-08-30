@@ -5,8 +5,9 @@ using System.IO;
 namespace WeChatSync
 {
     /// <summary>
-    /// 全量原样镜像规划：账号目录内所有文件（含 db_storage 三件套、cache/temp 等）
-    /// 转成相对路径上传项。不做任何排除——服务器镜像与源目录结构字节一致。
+    /// 全量镜像规划：账号目录内文件转成相对路径上传项。
+    /// 排除 db_storage（数据库仅走行级同步）与 cache（可再生缓存），
+    /// 其余原样镜像——服务器目录结构与源一致。
     /// </summary>
     public static class FileSyncPlanner
     {
@@ -25,6 +26,10 @@ namespace WeChatSync
             {
                 var relativePath = ToForwardSlashes(GetRelativePath(account.DirectoryPath, file));
                 if (string.IsNullOrEmpty(relativePath))
+                {
+                    continue;
+                }
+                if (IsMirrorExcluded(relativePath))
                 {
                     continue;
                 }
@@ -83,6 +88,17 @@ namespace WeChatSync
         public static string GetCheckpointKey(string accountId, string relativePath)
         {
             return accountId + "/" + (relativePath ?? string.Empty).Replace('\\', '/');
+        }
+
+        /// <summary>
+        /// 镜像排除：db_storage（数据库内容由行级同步承担）、cache（可再生）。
+        /// db-shm/db-wal 不镜像不处理；文件事件仍用于触发数据库行级同步。
+        /// </summary>
+        public static bool IsMirrorExcluded(string relativePath)
+        {
+            var normalized = (relativePath ?? string.Empty).Replace('\\', '/').ToLowerInvariant();
+            return normalized.StartsWith("db_storage/", StringComparison.Ordinal)
+                   || normalized.StartsWith("cache/", StringComparison.Ordinal);
         }
 
         /// <summary>db_storage 下的数据库文件（.db 及其 WAL/SHM/JOURNAL 旁车）。</summary>

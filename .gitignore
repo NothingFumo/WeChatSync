@@ -57,7 +57,9 @@ WeChatSyncData/
 UpgradeLog.htm
 
 ## Native runtime library
-!resources/WCDB.dll
+!Resources/WCDB.dll
+!Resources/wcs_native.dll
 
 ## Native runtime library
-!resources/WCDB.dll
+!Resources/WCDB.dll
+!Resources/wcs_native.dll

@@ -48,9 +48,19 @@ namespace WeChatSync.KeyChain
             }
         }
 
-        public bool HasKey(string wxid)
+
+        /// <summary>外部密钥源注入（测试/扩展密钥提供方），立即落盘。</summary>
+        public void Seed(WeChatKeyResult key)
         {
-            return GetKey(wxid) != null;
+            if (key == null || string.IsNullOrWhiteSpace(key.WxId) || string.IsNullOrWhiteSpace(key.DbKey))
+            {
+                return;
+            }
+            lock (_syncRoot)
+            {
+                _byWxid[key.WxId] = key;
+            }
+            SaveToDisk(key);
         }
 
         public IReadOnlyList<WeChatKeyResult> Snapshot()

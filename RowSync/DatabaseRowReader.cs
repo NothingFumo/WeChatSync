@@ -99,33 +99,21 @@ namespace WeChatSync.RowSync
             var limit = maxRows > 0 ? maxRows : 1000;
             cancellationToken.ThrowIfCancellationRequested();
 
-            lock (NativeLock)
+                        lock (NativeLock)
             {
-                var handle = 0L;
+                // account open 依赖 session.db；打开后再按 kind/path 查询其他业务库
+                var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
+                if (string.IsNullOrWhiteSpace(sessionDbPath))
+                {
+                    return DatabaseRowReadResult.Fail("未在 db_storage 下找到 session.db");
+                }
+
                 try
                 {
-                    var initCode = WcdbInterop.WcdbInit();
-                    if (initCode != 0)
+                    using (var connection = WcdbConnection.Open(sessionDbPath, key, item.AccountId))
                     {
-                        return DatabaseRowReadResult.Fail("WCDB 初始化失败: " + initCode);
+                        return ReadRowsFromOpenHandle(connection.Handle, item, cursorStore, limit, cancellationToken);
                     }
-
-                    // account open 依赖 session.db；打开后按 kind/path 查询其他业务库
-                    var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
-                    if (string.IsNullOrWhiteSpace(sessionDbPath))
-                    {
-                        return DatabaseRowReadResult.Fail("未在 db_storage 下找到 session.db");
-                    }
-
-                    var openCode = WcdbInterop.WcdbOpenAccount(WcdbInterop.ToUtf8Z(sessionDbPath), WcdbInterop.ToUtf8Z(key), out handle);
-                    if (openCode != 0 || handle <= 0)
-                    {
-                        return DatabaseRowReadResult.Fail("WCDB 账号打开失败: " + openCode);
-                    }
-
-                    TrySetMyWxid(handle, item.AccountId);
-
-                    return ReadRowsFromOpenHandle(handle, item, cursorStore, limit, cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -134,16 +122,6 @@ namespace WeChatSync.RowSync
                 catch (Exception ex)
                 {
                     return DatabaseRowReadResult.Fail(ex.Message);
-                }
-                finally
-                {
-                    try
-                    {
-                        WcdbInterop.WcdbShutdown();
-                    }
-                    catch
-                    {
-                    }
                 }
             }
         }
@@ -307,19 +285,6 @@ namespace WeChatSync.RowSync
             finally
             {
                 WcdbInterop.WcdbFreeString(jsonPtr);
-            }
-        }
-
-        private static void TrySetMyWxid(long handle, string accountId)
-        {
-            if (string.IsNullOrWhiteSpace(accountId)) return;
-            try
-            {
-                WcdbInterop.WcdbSetMyWxid(handle, WcdbInterop.ToUtf8Z(accountId));
-            }
-            catch
-            {
-                // 部分视图/函数需要 wxid 上下文；失败不阻断普通表读取
             }
         }
 

@@ -55,7 +55,6 @@ namespace WeChatSync.RowSync
     public sealed class WcdbDatabaseRowReader
     {
         private const string RowIdAlias = "wcdb_rowid";
-        private static readonly object NativeLock = new object();
 
         private readonly Func<string, string> _keyProvider;
 
@@ -99,7 +98,7 @@ namespace WeChatSync.RowSync
             var limit = maxRows > 0 ? maxRows : 1000;
             cancellationToken.ThrowIfCancellationRequested();
 
-                        lock (NativeLock)
+                        lock (WcdbConnection.NativeLock)
             {
                 // account open 依赖 session.db；打开后再按 kind/path 查询其他业务库
                 var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));

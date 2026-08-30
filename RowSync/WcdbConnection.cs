@@ -10,6 +10,12 @@ namespace WeChatSync.RowSync
     /// </summary>
     internal sealed class WcdbConnection : IDisposable
     {
+        /// <summary>
+        /// sqlcipher.dll 全局状态锁：init/shutdown 是进程级状态，
+        /// 所有 native 会话（行读取、防撤回部署）必须整段持锁串行访问。
+        /// </summary>
+        internal static readonly object NativeLock = new object();
+
         private WcdbAuthServer _authServer;
         private long _handle;
         private bool _shutdown;

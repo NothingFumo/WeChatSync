@@ -80,6 +80,65 @@ class ClientCompatTest {
         assertTrue(!Files.exists(cfg.dataDir.resolve("accounts/wxid_c_0001/mirror/bad.txt")), "校验失败不应落盘")
     }
 
+    /** 分片协议:X-Upload-Id 落片 → 末片组装 + SHA 校验(契约头名) */
+    @Test
+    fun chunkedUploadAssembles() = testApplication {
+        val cfg = testConfig()
+        application { module(cfg) }
+        val body = ByteArray(5 * 1024 * 1024 + 123) { (it % 251).toByte() }
+        val fullSha = sha256(body)
+        val chunkSize = 3 * 1024 * 1024
+        val total = (body.size + chunkSize - 1) / chunkSize
+
+        for (i in 0 until total) {
+            val start = i * chunkSize
+            val end = minOf(start + chunkSize, body.size)
+            val resp = client.post("/api/sync/files") {
+                header("Authorization", "Bearer test-token-123")
+                header("X-Account", "wxid_chunk_0001")
+                header("X-Path", "msg/video/big.mp4")
+                header("X-Sha256", fullSha)
+                header("X-Upload-Id", "contract-upload-001")
+                header("X-Chunk-Index", i.toString())
+                header("X-Chunk-Total", total.toString())
+                contentType(ContentType.Application.OctetStream)
+                setBody(body.copyOfRange(start, end))
+            }
+            val expected = if (i == total - 1) HttpStatusCode.Created else HttpStatusCode.Accepted
+            assertEquals(expected, resp.status, "片 $i 响应应为 $expected")
+        }
+
+        val target = cfg.dataDir.resolve("accounts/wxid_chunk_0001/mirror/msg/video/big.mp4")
+        assertTrue(Files.exists(target), "组装后文件应存在")
+        val assembled = Files.readAllBytes(target)
+        assertEquals(body.size, assembled.size, "组装大小应一致")
+        assertEquals(fullSha, sha256(assembled), "组装后 sha256 应一致")
+        assertTrue(!Files.exists(cfg.dataDir.resolve("uploads/contract-upload-001")), "分片区应清理")
+    }
+
+    /** 分片幂等:同 uploadId 重放末片不报错 */
+    @Test
+    fun chunkedUploadIdempotent() = testApplication {
+        val cfg = testConfig()
+        application { module(cfg) }
+        val body = ByteArray(2 * 1024 * 1024) { 7 }
+        val fullSha = sha256(body)
+        for (round in 1..2) {
+            val resp = client.post("/api/sync/files") {
+                header("Authorization", "Bearer test-token-123")
+                header("X-Account", "wxid_chunk_0002")
+                header("X-Path", "msg/video/again.mp4")
+                header("X-Sha256", fullSha)
+                header("X-Upload-Id", "contract-upload-002")
+                header("X-Chunk-Index", "0")
+                header("X-Chunk-Total", "1")
+                contentType(ContentType.Application.OctetStream)
+                setBody(body)
+            }
+            assertEquals(HttpStatusCode.Created, resp.status, "第 $round 轮末片应为 201")
+        }
+    }
+
     /** 密钥:files 端点 keys/ 前缀转存密钥专区(单一入口) */
     @Test
     fun keysPrefixRoutedToKeysDir() = testApplication {

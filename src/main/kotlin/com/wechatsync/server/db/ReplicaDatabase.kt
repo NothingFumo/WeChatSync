@@ -48,6 +48,7 @@ class ReplicaDatabase private constructor(
                     runCatching { conn.createStatement().use { it.execute(sql) } }
                         .onFailure { e -> if (!isAlreadyExists(e)) log.warn("schema 跳过: {}", e.message) }
                 }
+                ensureSortSeqIndexes(conn)
 
                 var applied = 0
                 val seen = querySyncedKeys(conn, rows.map { metaKey(it.tableName, it.rowId) })
@@ -64,6 +65,38 @@ class ReplicaDatabase private constructor(
                 conn.rollback()
                 throw e
             }
+        }
+    }
+
+    /**
+     * 为含 sort_seq 列的表补表达式索引(消息分页加速):
+     * CREATE INDEX ... ON <table>(COALESCE(sort_seq, create_time * 1000))
+     * 与 WebQueries 分页查询表达式完全一致,索引可直接命中。
+     */
+    private fun ensureSortSeqIndexes(conn: Connection) {
+        val tables = mutableListOf<String>()
+        conn.createStatement().use { st ->
+            st.executeQuery(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name != '_sync_meta'"
+            ).use { rs -> while (rs.next()) tables.add(rs.getString(1)) }
+        }
+        for (table in tables) {
+            val cols = runCatching {
+                conn.createStatement().use { st ->
+                    st.executeQuery("PRAGMA table_info(\"$table\")").use { rs ->
+                        val list = mutableListOf<String>()
+                        while (rs.next()) list.add(rs.getString(2))
+                        list
+                    }
+                }
+            }.getOrDefault(emptyList())
+            // 表达式索引需与查询 COALESCE(sort_seq, create_time * 1000) 完全一致:两列都必须存在
+            if ("sort_seq" !in cols || "create_time" !in cols) continue
+            runCatching {
+                conn.createStatement().use {
+                    it.execute("CREATE INDEX IF NOT EXISTS \"idx_${table}_sort\" ON \"$table\"(COALESCE(sort_seq, create_time * 1000))")
+                }
+            }.onFailure { e -> log.warn("sort_seq 索引建立失败 {}: {}", table, e.message) }
         }
     }
 

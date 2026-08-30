@@ -150,7 +150,7 @@ class WebQueries(private val layout: StorageLayout) {
     fun messages(wxid: String, session: String, before: Long?, limit: Int): MessagePage {
         val table = "Msg_${md5Hex(session)}"
         val myRowId = myRowId(wxid)
-        val rows = mutableListOf<MessageDto>()
+        val perDb = mutableListOf<List<MessageDto>>()
         val revokeRefs = mutableListOf<Pair<MessageDto, Long>>()
 
         for (dbPath in messageDbFiles(wxid)) {
@@ -165,6 +165,7 @@ class WebQueries(private val layout: StorageLayout) {
                     if (before != null) append("COALESCE(sort_seq, create_time * 1000) < $before") else append("1=1")
                     append(" ORDER BY COALESCE(sort_seq, create_time * 1000) DESC LIMIT $limit")
                 }
+                val dbRows = mutableListOf<MessageDto>()
                 try {
                     c.createStatement().use { st ->
                         st.executeQuery(sql).use { rs ->
@@ -174,7 +175,7 @@ class WebQueries(private val layout: StorageLayout) {
                                     if (dto.isRevoke && dto.revokeOfServerId != null) {
                                         revokeRefs += dto to dto.revokeOfServerId
                                     }
-                                    rows += dto
+                                    dbRows += dto
                                 }
                             }
                         }
@@ -182,12 +183,12 @@ class WebQueries(private val layout: StorageLayout) {
                 } catch (e: Throwable) {
                     log.warn("消息查询失败 {}: {} SQL={}", table, e.message, sql)
                 }
+                perDb += dbRows
             }
         }
 
-        // 按全局排序键降序,截取 limit
-        rows.sortByDescending { it.sortSeq }
-        val page = rows.take(limit)
+        // k 路归并:每库结果已按 sort_seq 降序(表达式索引),取前 limit
+        val page = kWayMerge(perDb, limit)
         val nextBefore = page.lastOrNull()?.sortSeq
 
         // 撤回关联:revokeOfServerId → 原消息行内容(触发器保留行)
@@ -255,6 +256,26 @@ class WebQueries(private val layout: StorageLayout) {
             revokeOfServerId = revokeServerId,
             revokeOriginal = null,
         )
+    }
+
+    /** k 路归并:输入为各库有序(降序)列表,合并取前 limit 条 */
+    private fun kWayMerge(lists: List<List<MessageDto>>, limit: Int): List<MessageDto> {
+        val result = ArrayList<MessageDto>(minOf(limit, lists.size))
+        val cursor = IntArray(lists.size)
+        while (result.size < limit) {
+            var best = -1
+            var bestSeq = Long.MIN_VALUE
+            for (i in lists.indices) {
+                val idx = cursor[i]
+                if (idx >= lists[i].size) continue
+                val seq = lists[i][idx].sortSeq
+                if (seq > bestSeq) { bestSeq = seq; best = i }
+            }
+            if (best < 0) break
+            result.add(lists[best][cursor[best]])
+            cursor[best]++
+        }
+        return result
     }
 
     private fun renderOriginal(localType: Int, content: String?): String {

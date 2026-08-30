@@ -60,6 +60,10 @@
     <Compile Include="Log.cs" />
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="RowSync\DatabaseRowCursorStore.cs" />
+    <Compile Include="RowSync\DatabaseRowReader.cs" />
+    <Compile Include="RowSync\DatabaseSyncService.cs" />
+    <Compile Include="RowSync\WcdbInterop.cs" />
     <Compile Include="SyncCheckpointStore.cs" />
     <Compile Include="SyncConfig.cs" />
     <Compile Include="UploadClient.cs" />

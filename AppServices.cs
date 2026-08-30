@@ -1,5 +1,6 @@
 using System;
 using WeChatSync.KeyChain;
+using WeChatSync.RowSync;
 
 namespace WeChatSync
 {
@@ -15,6 +16,8 @@ namespace WeChatSync
         private UploadQueue _queue;
         private FileMirrorService _mirror;
         private KeySyncService _keySync;
+        private DatabaseRowCursorStore _rowCursorStore;
+        private DatabaseSyncService _databaseSync;
 
         public AppServices(SyncConfig config)
         {
@@ -35,6 +38,12 @@ namespace WeChatSync
             _keySync.Start();
 
             _mirror = new FileMirrorService(_config, _checkpoint, _queue);
+
+            _rowCursorStore = new DatabaseRowCursorStore(_config.DatabaseRowCursorPath);
+            _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _rowCursorStore);
+            _mirror.DatabaseFileChanged += _databaseSync.OnDatabaseFileChanged;
+            _databaseSync.Start();
+
             _mirror.Start();
         }
 
@@ -42,8 +51,14 @@ namespace WeChatSync
         {
             if (_mirror != null)
             {
+                _mirror.DatabaseFileChanged -= _databaseSync.OnDatabaseFileChanged;
                 _mirror.Dispose();
                 _mirror = null;
+            }
+            if (_databaseSync != null)
+            {
+                _databaseSync.Dispose();
+                _databaseSync = null;
             }
             if (_keySync != null)
             {

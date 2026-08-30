@@ -1,0 +1,229 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using WeChatSync.KeyChain;
+
+namespace WeChatSync.RowSync
+{
+    /// <summary>
+    /// 数据库行级同步服务：订阅镜像服务的 db_storage 文件变更事件，
+    /// 按主库路径去重入队 → wcdb 增量读取（batch 1000）→
+    /// POST /api/sync/database-changes → 仅 2xx 后推进 rowid 游标。
+    /// hasMoreRows 时立即续读直到追上；失败按重试间隔无限重试。
+    /// 密钥门控：账号无密钥时跳过（rowReadStatus=not_configured）。
+    /// </summary>
+    public sealed class DatabaseSyncService : IDisposable
+    {
+        private readonly SyncConfig _config;
+        private readonly IDatabaseSyncClient _client;
+        private readonly KeyStore _keyStore;
+        private readonly DatabaseRowCursorStore _cursorStore;
+        private readonly BlockingCollection<DatabaseSyncItem> _pending = new BlockingCollection<DatabaseSyncItem>();
+        private readonly object _syncRoot = new object();
+        private readonly HashSet<string> _known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private Task _worker;
+        private readonly Func<string, string> _keyProvider;
+
+        public DatabaseSyncService(SyncConfig config, IDatabaseSyncClient client, KeyStore keyStore, DatabaseRowCursorStore cursorStore)
+        {
+            _config = config;
+            _client = client;
+            _keyStore = keyStore;
+            _cursorStore = cursorStore;
+            _keyProvider = wxid =>
+            {
+                var key = keyStore.GetKey(wxid);
+                return key == null ? null : key.DbKey;
+            };
+        }
+
+        public void Start()
+        {
+            _worker = Task.Run(() => WorkerLoop());
+            Log.Info("数据库行级同步已启动, batch=" + _config.DatabaseRowBatchSize);
+        }
+
+        /// <summary>镜像服务 db 文件变更回调（accountId, 主库相对路径, 主库绝对路径）。</summary>
+        public void OnDatabaseFileChanged(string accountId, string primaryRelativePath, string primarySourcePath)
+        {
+            if (string.IsNullOrEmpty(accountId) || string.IsNullOrEmpty(primaryRelativePath))
+            {
+                return;
+            }
+
+            var item = BuildItem(accountId, primaryRelativePath, primarySourcePath);
+            if (item == null)
+            {
+                return;
+            }
+
+            var key = accountId + "|" + primaryRelativePath;
+            lock (_syncRoot)
+            {
+                if (_known.Add(key))
+                {
+                    _pending.Add(item);
+                }
+            }
+        }
+
+        private DatabaseSyncItem BuildItem(string accountId, string primaryRelativePath, string primarySourcePath)
+        {
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(primarySourcePath);
+                if (!info.Exists)
+                {
+                    return null;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+
+            return new DatabaseSyncItem
+            {
+                AccountId = accountId,
+                AccountDirectoryPath = FindAccountDirectory(accountId),
+                DatabaseRelativePath = primaryRelativePath,
+                PrimaryDatabasePath = primarySourcePath,
+                ChangeKind = "changed",
+                LastWriteUtc = info.LastWriteTimeUtc,
+                Length = info.Length,
+                RowReadStatus = "pending",
+                Rows = new List<DatabaseSyncedRow>(),
+                Watermarks = new List<DatabaseRowWatermark>()
+            };
+        }
+
+        private string FindAccountDirectory(string accountId)
+        {
+            // 账号目录由镜像服务持有；此处通过发现兜底定位（同一根目录）
+            var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
+            if (root == null) return null;
+            foreach (var account in AccountDiscovery.DiscoverAccounts(root))
+            {
+                if (string.Equals(account.Wxid, accountId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return account.DirectoryPath;
+                }
+            }
+            return null;
+        }
+
+        private async Task WorkerLoop()
+        {
+            var token = _cancellation.Token;
+            var reader = new WcdbDatabaseRowReader(_keyProvider);
+
+            foreach (var item in _pending.GetConsumingEnumerable(token))
+            {
+                try
+                {
+                    await ProcessItem(reader, item, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn(string.Format("行级同步异常: {0}/{1}: {2}", item.AccountId, item.DatabaseRelativePath, ex.Message));
+                    await DelayRetry(token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_syncRoot)
+                    {
+                        _known.Remove(item.AccountId + "|" + item.DatabaseRelativePath);
+                    }
+                }
+            }
+        }
+
+        private async Task ProcessItem(WcdbDatabaseRowReader reader, DatabaseSyncItem item, CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var result = await reader.ReadRowsAsync(item, _cursorStore, _config.DatabaseRowBatchSize, token).ConfigureAwait(false);
+                if (!result.Success)
+                {
+                    // 密钥缺失等门控场景：标记 not_configured 并让位，避免空转刷错误日志
+                    item.RowReadStatus = "failed";
+                    item.RowReadError = result.Error;
+                    if (result.Error != null && result.Error.Contains("密钥不可用"))
+                    {
+                        item.RowReadStatus = "not_configured";
+                        Log.Info("密钥门控: " + result.Error);
+                        return;
+                    }
+                    Log.Warn(string.Format("行读取失败: {0}/{1}: {2}", item.AccountId, item.DatabaseRelativePath, result.Error));
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                item.Rows = result.Rows;
+                item.Watermarks = result.Watermarks;
+                item.SchemaSqls = result.SchemaSqls;
+                item.HasMoreRows = result.HasMoreRows;
+                item.RowReadStatus = "ok";
+                item.RowReadError = string.Empty;
+
+                var uploaded = await _client.UploadDatabaseChangesAsync(item, token).ConfigureAwait(false);
+                if (!uploaded)
+                {
+                    Log.Warn(string.Format("行级载荷上传失败(非2xx): {0}/{1}", item.AccountId, item.DatabaseRelativePath));
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                // 仅服务端确认后推进游标，避免上传失败造成数据缺口
+                foreach (var watermark in result.Watermarks)
+                {
+                    _cursorStore.Advance(watermark.AccountId, watermark.DatabaseRelativePath, watermark.TableName, watermark.RowId);
+                }
+
+                if (!result.HasMoreRows)
+                {
+                    return;
+                }
+                // 还有更多行：立即续读
+            }
+        }
+
+        private async Task DelayRetry(CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(_config.RetryDelay, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            _cancellation.Cancel();
+            try
+            {
+                if (_worker != null)
+                {
+                    _worker.Wait(TimeSpan.FromSeconds(3));
+                }
+            }
+            catch
+            {
+            }
+            _pending.Dispose();
+            _cancellation.Dispose();
+        }
+    }
+}

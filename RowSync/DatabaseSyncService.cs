@@ -164,7 +164,18 @@ namespace WeChatSync.RowSync
                     continue;
                 }
 
-                var result = await reader.ReadRowsAsync(item, _cursorStore, _config.DatabaseRowBatchSize, connection, token).ConfigureAwait(false);
+                DatabaseRowReadResult result;
+                try
+                {
+                    result = await reader.ReadRowsAsync(item, _cursorStore, _config.DatabaseRowBatchSize, connection, token).ConfigureAwait(false);
+                }
+                catch (SqlcipherException)
+                {
+                    // 运行中连接失效（微信重启重建库文件等）→ 丢弃重建，避免坏连接被无限复用
+                    DropRowConnection();
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
                 if (!result.Success)
                 {
                     // 密钥缺失等门控场景：标记 not_configured 并让位，避免空转刷错误日志
@@ -210,6 +221,16 @@ namespace WeChatSync.RowSync
             }
         }
 
+        private void DropRowConnection()
+        {
+            if (_rowConnection != null)
+            {
+                _rowConnection.Dispose();
+                _rowConnection = null;
+                _rowConnectionAccount = null;
+            }
+        }
+
         private SqlcipherConnection GetOrOpenRowConnection(DatabaseSyncItem item)
         {
             if (_rowConnection != null
@@ -219,11 +240,7 @@ namespace WeChatSync.RowSync
             }
             try
             {
-                if (_rowConnection != null)
-                {
-                    _rowConnection.Dispose();
-                    _rowConnection = null;
-                }
+                DropRowConnection();
                 var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
                 if (string.IsNullOrWhiteSpace(sessionDbPath))
                 {

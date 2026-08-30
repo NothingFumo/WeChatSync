@@ -110,6 +110,10 @@ namespace WeChatSync.RowSync
             {
                 throw;
             }
+            catch (SqlcipherException)
+            {
+                throw; // 连接/库错误：调用方须重建连接后重试
+            }
             catch (Exception ex)
             {
                 return DatabaseRowReadResult.Fail(ex.Message);

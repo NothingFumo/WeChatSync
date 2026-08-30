@@ -105,7 +105,11 @@ namespace WeChatSync.RowSync
         [DllImport("sqlcipher.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern void sqlite3_free(IntPtr ptr);
 
-        /// <summary>执行查询返回行数组（列名 → 值）。</summary>
+        /// <summary>
+        /// 执行查询返回行数组（列名 → 值）。
+        /// 失败抛 <see cref="SqlcipherException"/>（连接失效/库损坏必须显式暴露，
+        /// 否则会被静默成"无新行"造成数据丢失）。
+        /// </summary>
         public static List<Dictionary<string, object>> Query(IntPtr db, string sql)
         {
             var rows = new List<Dictionary<string, object>>();
@@ -113,7 +117,7 @@ namespace WeChatSync.RowSync
             var rc = sqlite3_prepare_v2(db, ToUtf8Z(sql), -1, out stmt, out tail);
             if (rc != Ok)
             {
-                return rows;
+                throw new SqlcipherException("查询准备失败: " + PtrToStringUtf8(sqlite3_errmsg(db)), rc);
             }
             try
             {
@@ -123,8 +127,17 @@ namespace WeChatSync.RowSync
                 {
                     columnNames[i] = PtrToStringUtf8(sqlite3_column_name(stmt, i)) ?? "col" + i;
                 }
-                while (sqlite3_step(stmt) == Row)
+                while (true)
                 {
+                    var stepRc = sqlite3_step(stmt);
+                    if (stepRc == Done)
+                    {
+                        break;
+                    }
+                    if (stepRc != Row)
+                    {
+                        throw new SqlcipherException("查询执行失败: " + PtrToStringUtf8(sqlite3_errmsg(db)), stepRc);
+                    }
                     var row = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                     for (var i = 0; i < columnCount; i++)
                     {

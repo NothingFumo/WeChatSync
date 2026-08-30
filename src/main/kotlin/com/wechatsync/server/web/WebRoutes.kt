@@ -1,24 +1,189 @@
 package com.wechatsync.server.web
 
+import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.storage.StorageLayout
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutgoingContent
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.request.header
+import io.ktor.server.request.receive
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
+import io.ktor.server.routing.intercept
+import io.ktor.server.routing.route
+import kotlinx.serialization.Serializable
+import org.slf4j.LoggerFactory
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import kotlin.io.path.createDirectories
 
 /**
- * 网页数据 API(/api/web/...),会话 token 认证:
- * - GET  /api/web/accounts            账号(wxid)列表
- * - GET  /api/web/<wxid>/sessions     会话列表
- * - GET  /api/web/<wxid>/messages     消息分页
- * - GET  /api/web/<wxid>/moments      朋友圈
- * - GET  /api/web/<wxid>/contacts     联系人
- * - GET  /api/web/<wxid>/media/...    媒体解密(图片/视频)
- * 前端静态资源由静态文件插件托管(微信原生样式)。
+ * 网页数据 API(/api/web/...),管理会话 token 认证(login/setup/status 除外):
+ * - GET /api/web/accounts                    账号列表
+ * - GET /api/web/{wxid}/sessions             会话列表
+ * - GET /api/web/{wxid}/messages             消息分页(按 sort_seq 全局倒序)
+ * - GET /api/web/{wxid}/contacts             联系人
+ * - GET /api/web/{wxid}/moments              朋友圈(按 tid 倒序)
+ * - GET /api/web/{wxid}/image                图片解密(imageXorKey/imageAesKey)
+ * - GET /api/web/{wxid}/video                视频直流(未加密)
+ * - GET /api/web/{wxid}/avatar               头像
  */
 fun Route.webRoutes(
     auth: AdminAuth,
     config: ServerConfig,
     layout: StorageLayout,
 ) {
-    // 实现见后续提交
+    val log = LoggerFactory.getLogger("WebRoutes")
+    val queries = WebQueries(layout)
+    val keys = KeyReader(layout)
+    val mediaCache = layout.dataDir.resolve("media-cache")
+
+    route("/api/web") {
+        intercept(ApplicationCallPipeline.Call) {
+            // login/setup/status 免认证
+            val path = context.request.local.uri
+            val exempt = path.endsWith("/login") || path.endsWith("/setup") || path.endsWith("/status")
+            if (!exempt) {
+                val token = context.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
+                    ?: context.request.queryParameters["token"]
+                if (token == null || !auth.validateSession(token)) {
+                    context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未登录"))
+                    finish()
+                }
+            }
+        }
+
+        get("/accounts") {
+            call.respond(queries.accounts())
+        }
+
+        get("/{wxid}/sessions") {
+            val wxid = call.parameters["wxid"] ?: ""
+            call.respond(queries.sessions(wxid))
+        }
+
+        get("/{wxid}/messages") {
+            val wxid = call.parameters["wxid"] ?: ""
+            val session = call.request.queryParameters["session"] ?: ""
+            if (session.isEmpty()) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 session 参数"))
+                return@get
+            }
+            val before = call.request.queryParameters["before"]?.toLongOrNull()
+            val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 200)
+            call.respond(queries.messages(wxid, session, before, limit))
+        }
+
+        get("/{wxid}/contacts") {
+            call.respond(queries.contacts(call.parameters["wxid"] ?: ""))
+        }
+
+        get("/{wxid}/moments") {
+            val wxid = call.parameters["wxid"] ?: ""
+            val before = call.request.queryParameters["before"]?.toLongOrNull()
+            val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 20).coerceIn(1, 100)
+            call.respond(queries.moments(wxid, before, limit))
+        }
+
+        // ---- 媒体 ----
+
+        get("/{wxid}/image") {
+            val wxid = call.parameters["wxid"] ?: ""
+            val session = call.request.queryParameters["session"] ?: ""
+            val md5 = call.request.queryParameters["md5"]?.lowercase() ?: ""
+            val createTime = call.request.queryParameters["t"]?.toLongOrNull()
+            if (session.isEmpty() || md5.isEmpty()) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 session/md5"))
+                return@get
+            }
+            val cached = mediaCache.resolve(wxid).resolve("$md5.img")
+            if (Files.isRegularFile(cached)) {
+                call.response.headers.append("Cache-Control", "public, max-age=86400")
+            call.respondBytes(Files.readAllBytes(cached), ContentType.Image.JPEG)
+                return@get
+            }
+            val dat = queries.resolveImageDat(wxid, session, md5, createTime)
+                ?: run {
+                    call.respond(HttpStatusCode.NotFound, ErrorResponse("图片文件未同步"))
+                    return@get
+                }
+            val accountKeys = keys.latest(wxid)
+            if (accountKeys?.imageXorKey == null) {
+                call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("缺少图片解密密钥"))
+                return@get
+            }
+            val raw = runCatching { Files.readAllBytes(dat) }.getOrNull()
+                ?: run {
+                    call.respond(HttpStatusCode.NotFound, ErrorResponse("图片读取失败"))
+                    return@get
+                }
+            val decrypted = DatDecryptor.decrypt(raw, accountKeys.imageXorKey!!, accountKeys.imageAesKey)
+                ?: run {
+                    call.respond(HttpStatusCode.UnsupportedMediaType, ErrorResponse("不支持的图片格式(wxgf 等)"))
+                    return@get
+                }
+            val contentType = detectImageType(decrypted)
+            if (contentType != null) {
+                runCatching {
+                    mediaCache.resolve(wxid).createDirectories()
+                    Files.write(cached, decrypted)
+                }
+            }
+            call.response.headers.append("Cache-Control", "public, max-age=86400")
+            call.respondBytes(decrypted, contentType ?: ContentType.Application.OctetStream)
+        }
+
+        get("/{wxid}/video") {
+            val wxid = call.parameters["wxid"] ?: ""
+            val md5 = call.request.queryParameters["md5"]?.lowercase() ?: ""
+            val createTime = call.request.queryParameters["t"]?.toLongOrNull()
+            if (md5.isEmpty()) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 md5"))
+                return@get
+            }
+            val file = queries.resolveVideoFile(wxid, md5, createTime)
+                ?: run {
+                    call.respond(HttpStatusCode.NotFound, ErrorResponse("视频文件未同步"))
+                    return@get
+                }
+            call.respondBytes(Files.readAllBytes(file), ContentType.Video.MP4)
+        }
+
+        get("/{wxid}/avatar") {
+            val wxid = call.parameters["wxid"] ?: ""
+            val md5 = call.request.queryParameters["md5"]
+            val file = queries.resolveAvatar(wxid, md5)
+                ?: run {
+                    call.respond(HttpStatusCode.NotFound, ErrorResponse("头像未找到"))
+                    return@get
+                }
+            call.response.headers.append("Cache-Control", "public, max-age=86400")
+            call.respondBytes(
+                runCatching { Files.readAllBytes(file) }.getOrNull() ?: ByteArray(0),
+                ContentType.Image.JPEG,
+            )
+        }
+    }
 }
+
+
+private fun detectImageType(data: ByteArray): ContentType? = when {
+    data.size >= 3 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte() && data[2] == 0xFF.toByte() ->
+        ContentType.Image.JPEG
+    data.size >= 8 && data[0] == 0x89.toByte() && data[1] == 0x50.toByte() && data[2] == 0x4E.toByte() && data[3] == 0x47.toByte() ->
+        ContentType.Image.PNG
+    data.size >= 6 && data[0] == 0x47.toByte() && data[1] == 0x49.toByte() && data[2] == 0x46.toByte() ->
+        ContentType.Image.GIF
+    data.size >= 12 && data[0] == 0x52.toByte() && data[1] == 0x49.toByte() && data[2] == 0x46.toByte() && data[3] == 0x46.toByte() ->
+        ContentType("image", "webp") // RIFF....WEBP
+    else -> null
+}
+
+@Serializable
+data class WebLoginRequest(val password: String)

@@ -112,7 +112,7 @@ namespace WeChatSync.RowSync
             }
             catch (Exception ex)
             {
-                Log.Warn("行游标持久化失败: " + ex.Message);
+
             }
         }
     }

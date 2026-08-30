@@ -34,7 +34,7 @@ namespace WeChatSync
         public void Start()
         {
             _scanLoop = Task.Run(() => ScanLoop(_cancellation.Token));
-            Log.Info("文件镜像服务已启动");
+
         }
 
         private async Task ScanLoop(CancellationToken token)
@@ -47,7 +47,7 @@ namespace WeChatSync
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn("全量扫描异常: " + ex.Message);
+
                 }
 
                 try
@@ -66,7 +66,7 @@ namespace WeChatSync
             var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
             if (root == null)
             {
-                Log.Warn("未定位到 xwechat_files 根目录，等待下轮扫描");
+
                 return;
             }
             if (!string.Equals(root, _root, StringComparison.OrdinalIgnoreCase))
@@ -78,7 +78,7 @@ namespace WeChatSync
             var accounts = AccountDiscovery.DiscoverAccounts(root);
             if (accounts.Count == 0)
             {
-                Log.Warn("根目录下未发现 wxid 账号目录: " + root);
+
                 return;
             }
 
@@ -103,8 +103,6 @@ namespace WeChatSync
                 skipped += items.Count;
             }
 
-            Log.Info(string.Format("全量扫描完成: 账号 {0} 个, 新规划上传 {1} 项, checkpoint 命中 {2} 项",
-                accounts.Count, planned, skipped - planned));
         }
 
         private void NotifyDatabaseChanged(string accountId, string relativePath, string sourcePath)
@@ -169,14 +167,13 @@ namespace WeChatSync
                 watcher.Created += (s, e) => OnFileEvent(account, e.FullPath);
                 watcher.Changed += (s, e) => OnFileEvent(account, e.FullPath);
                 watcher.Renamed += (s, e) => OnFileEvent(account, e.FullPath);
-                watcher.Error += (s, e) => Log.Warn("文件监视器错误: " + e.GetException().Message);
                 watcher.EnableRaisingEvents = _config.EnableRealtimeWatch;
                 _watchers.Add(watcher);
-                Log.Info("已监视账号目录: " + account.DirectoryPath);
+
             }
             catch (Exception ex)
             {
-                Log.Warn("创建文件监视器失败: " + account.DirectoryPath + ": " + ex.Message);
+
             }
         }
 
@@ -216,7 +213,7 @@ namespace WeChatSync
             }
             catch (Exception ex)
             {
-                Log.Warn("文件事件处理异常: " + ex.Message);
+
             }
         }
 

@@ -13,7 +13,6 @@ namespace WeChatSync
     {
         private const string AppName = "WeChatSync";
         private const string MutexName = "WeChatSync_SingleInstance";
-        private const int AttachParentProcess = -1;
 
         [STAThread]
         private static void Main(string[] args)
@@ -27,17 +26,8 @@ namespace WeChatSync
 
                 KillExistingInstances();
 
-                var consoleMode = args != null
-                    && args.Any(a => string.Equals(a, "--console", StringComparison.OrdinalIgnoreCase));
-                if (consoleMode)
-                {
-                    AttachConsole(AttachParentProcess);
-                }
-
                 var config = SyncConfig.FromEnvironment();
                 Directory.CreateDirectory(config.StateDirectory);
-                Log.Init(config.StateDirectory);
-                Log.Info("WeChatSync 启动, 服务器: " + config.ServerBaseUrl + ", 微信根目录: " + config.RootSearchPath);
 
                 EnsureAutoStart();
 
@@ -50,7 +40,7 @@ namespace WeChatSync
                     }
                     catch (Exception ex)
                     {
-                        Log.Error("主循环异常", ex);
+
                     }
                 }
             }
@@ -107,17 +97,14 @@ namespace WeChatSync
                     if (!string.Equals(current, exePath, StringComparison.OrdinalIgnoreCase))
                     {
                         key.SetValue(AppName, exePath);
-                        Log.Info("已注册登录自启: " + exePath);
+
                     }
                 }
             }
             catch (Exception ex)
             {
-                Log.Warn("注册登录自启失败: " + ex.Message);
+
             }
         }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool AttachConsole(int dwProcessId);
     }
 }

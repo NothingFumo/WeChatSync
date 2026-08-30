@@ -32,7 +32,7 @@ namespace WeChatSync.KeyChain
             }
             _keyStore.KeyRefreshed += OnKeyRefreshed;
             _subscribed = true;
-            Log.Info("密钥同步服务已启动");
+
         }
 
         private void OnKeyRefreshed(object sender, WeChatKeyResult key)
@@ -77,11 +77,11 @@ namespace WeChatSync.KeyChain
                     RelativePath = relativePath,
                     ContentKind = "key"
                 });
-                Log.Info("密钥版本文件已入队上传: " + relativePath);
+
             }
             catch (Exception ex)
             {
-                Log.Warn("密钥版本文件生成失败: " + ex.Message);
+
             }
         }
 

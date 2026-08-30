@@ -34,7 +34,6 @@ namespace WeChatSync
         private readonly HttpClient _httpClient;
         private readonly Uri _uploadUri;
         private readonly Uri _databaseChangesUri;
-        private readonly string _clientMachineId;
         private readonly string _serverAuthToken;
         private bool _disposeClient;
 
@@ -54,7 +53,6 @@ namespace WeChatSync
             var baseUrl = serverBaseUrl.TrimEnd('/');
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
             _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
-            _clientMachineId = string.IsNullOrWhiteSpace(clientMachineId) ? Environment.MachineName : clientMachineId.Trim();
             _serverAuthToken = string.IsNullOrWhiteSpace(serverAuthToken) ? string.Empty : serverAuthToken.Trim();
         }
 
@@ -100,10 +98,8 @@ namespace WeChatSync
         {
             // header 名称与服务端 /api/sync/files 契约 v1 对齐；body 只承载原始文件内容
             content.Headers.Add("X-Account", item.AccountId ?? string.Empty);
-            content.Headers.Add("X-Client-Machine-Id", _clientMachineId);
             content.Headers.Add("X-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
             content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
-            content.Headers.Add("X-Size", file.Length.ToString(CultureInfo.InvariantCulture));
             content.Headers.Add("X-Sha256", sha256);
             content.Headers.Add("X-Mtime", file.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));
         }

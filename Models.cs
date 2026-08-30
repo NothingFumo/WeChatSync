@@ -94,60 +94,24 @@ namespace WeChatSync
             }
 
             var rows = new List<IDictionary<string, object>>();
-            var changesByTable = new Dictionary<string, IList<IDictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
-            var maxRowIdByTable = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-
             if (item.Rows != null)
             {
                 foreach (var row in item.Rows)
                 {
-                    if (row == null) continue;
-                    rows.Add(row.ToJsonObject());
-
-                    if (string.IsNullOrWhiteSpace(row.TableName)) continue;
-                    IList<IDictionary<string, object>> tableRows;
-                    if (!changesByTable.TryGetValue(row.TableName, out tableRows))
+                    if (row != null)
                     {
-                        tableRows = new List<IDictionary<string, object>>();
-                        changesByTable[row.TableName] = tableRows;
-                    }
-                    tableRows.Add(row.ToChangeRowObject());
-
-                    long maxRowId;
-                    if (!maxRowIdByTable.TryGetValue(row.TableName, out maxRowId) || row.RowId > maxRowId)
-                    {
-                        maxRowIdByTable[row.TableName] = row.RowId;
+                        rows.Add(row.ToJsonObject());
                     }
                 }
             }
 
-            var changes = new List<IDictionary<string, object>>();
-            var tableNames = new List<string>(changesByTable.Keys);
-            tableNames.Sort(StringComparer.OrdinalIgnoreCase);
-            foreach (var tableName in tableNames)
-            {
-                changes.Add(new Dictionary<string, object>
-                {
-                    { "table", tableName },
-                    { "op", "upsert" },
-                    { "primaryKey", new[] { "rowid" } },
-                    { "rows", changesByTable[tableName] }
-                });
-            }
-
-            var highWatermark = BuildHighWatermark(item, maxRowIdByTable);
-            var batchId = BuildBatchId(item, changes, highWatermark);
-
-            // schema/changes 负责落 SQLite，rows 保留给旧服务端和诊断日志兼容
+            // 契约 v1 单一格式：schema + rows（tableName/rowId），服务器按 (表,rowid) upsert
             var payload = new Dictionary<string, object>
             {
                 { "protocolVersion", 1 },
                 { "accountId", item.AccountId ?? string.Empty },
-                { "accountDirectoryPath", item.AccountDirectoryPath ?? string.Empty },
-                { "databaseRelativePath", (item.DatabaseRelativePath ?? string.Empty).Replace('\\', '/') },
+                { "databaseRelativePath", (item.DatabaseRelativePath ?? string.Empty).Replace("\\", "/") },
                 { "syncMode", "incremental" },
-                { "batchId", batchId },
-                { "highWatermark", highWatermark },
                 { "changeKind", item.ChangeKind ?? "changed" },
                 { "lastWriteTimeUtc", item.LastWriteUtc.ToString("o") },
                 { "size", item.Length },
@@ -155,64 +119,10 @@ namespace WeChatSync
                 { "rowReadError", item.RowReadError ?? string.Empty },
                 { "hasMoreRows", item.HasMoreRows },
                 { "schema", item.SchemaSqls ?? new List<string>() },
-                { "changes", changes },
                 { "rows", rows }
             };
 
             return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(payload);
-        }
-
-        private static string BuildHighWatermark(DatabaseSyncItem item, IDictionary<string, long> maxRowIdByTable)
-        {
-            var builder = new StringBuilder();
-            builder.Append("rowid");
-            if (maxRowIdByTable != null && maxRowIdByTable.Count > 0)
-            {
-                var tableNames = new List<string>(maxRowIdByTable.Keys);
-                tableNames.Sort(StringComparer.OrdinalIgnoreCase);
-                foreach (var tableName in tableNames)
-                {
-                    builder.Append('|');
-                    builder.Append((tableName ?? string.Empty).Replace("|", "%7C").Replace("=", "%3D"));
-                    builder.Append('=');
-                    builder.Append(maxRowIdByTable[tableName].ToString(CultureInfo.InvariantCulture));
-                }
-            }
-            else
-            {
-                builder.Append("|empty=");
-                builder.Append(item.Length.ToString(CultureInfo.InvariantCulture));
-            }
-
-            builder.Append("|mtime=");
-            builder.Append(item.LastWriteUtc.ToString("o", CultureInfo.InvariantCulture));
-            var readable = builder.ToString();
-            if (readable.Length <= 200)
-            {
-                return readable;
-            }
-            return "rowid-sha256:" + ComputeSha256Hex(readable);
-        }
-
-        private static string BuildBatchId(
-            DatabaseSyncItem item,
-            IList<IDictionary<string, object>> changes,
-            string highWatermark)
-        {
-            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-            var identity = new Dictionary<string, object>
-            {
-                { "protocolVersion", 1 },
-                { "accountId", item.AccountId ?? string.Empty },
-                { "databaseRelativePath", (item.DatabaseRelativePath ?? string.Empty).Replace('\\', '/') },
-                { "syncMode", "incremental" },
-                { "lastWriteTimeUtc", item.LastWriteUtc.ToString("o", CultureInfo.InvariantCulture) },
-                { "size", item.Length },
-                { "highWatermark", highWatermark ?? string.Empty },
-                { "schema", item.SchemaSqls ?? new List<string>() },
-                { "changes", changes ?? new List<IDictionary<string, object>>() }
-            };
-            return ComputeSha256Hex(serializer.Serialize(identity));
         }
 
         public static string ComputeSha256Hex(string value)

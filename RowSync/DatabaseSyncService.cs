@@ -121,7 +121,7 @@ namespace WeChatSync.RowSync
         private async Task WorkerLoop()
         {
             var token = _cancellation.Token;
-            var reader = new WcdbDatabaseRowReader(_keyProvider);
+            var reader = new SqlcipherRowReader(_keyProvider);
 
             foreach (var item in _pending.GetConsumingEnumerable(token))
             {
@@ -148,7 +148,7 @@ namespace WeChatSync.RowSync
             }
         }
 
-        private async Task ProcessItem(WcdbDatabaseRowReader reader, DatabaseSyncItem item, CancellationToken token)
+        private async Task ProcessItem(SqlcipherRowReader reader, DatabaseSyncItem item, CancellationToken token)
         {
             while (!token.IsCancellationRequested)
             {

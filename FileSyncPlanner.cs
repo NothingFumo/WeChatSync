@@ -1,0 +1,189 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+namespace WeChatSync
+{
+    /// <summary>
+    /// 全量原样镜像规划：账号目录内所有文件（含 db_storage 三件套、cache/temp 等）
+    /// 转成相对路径上传项。不做任何排除——服务器镜像与源目录结构字节一致。
+    /// </summary>
+    public static class FileSyncPlanner
+    {
+        /// <summary>规划单个账号目录的全部文件；跳过 checkpoint 已确认的文件。</summary>
+        public static List<UploadItem> PlanAccountFiles(
+            WeChatAccount account,
+            SyncCheckpointStore checkpoint)
+        {
+            var items = new List<UploadItem>();
+            if (account == null || string.IsNullOrEmpty(account.DirectoryPath) || !Directory.Exists(account.DirectoryPath))
+            {
+                return items;
+            }
+
+            foreach (var file in EnumerateFiles(account.DirectoryPath))
+            {
+                var relativePath = ToForwardSlashes(GetRelativePath(account.DirectoryPath, file));
+                if (string.IsNullOrEmpty(relativePath))
+                {
+                    continue;
+                }
+
+                FileInfo info;
+                try
+                {
+                    info = new FileInfo(file);
+                    if (!info.Exists)
+                    {
+                        continue; // 枚举期间被删除
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+
+                // checkpoint 命中（长度与最后修改时间一致）说明已同步，跳过
+                if (checkpoint != null
+                    && checkpoint.IsUpToDate(GetCheckpointKey(account.Wxid, relativePath), info.Length, info.LastWriteTimeUtc))
+                {
+                    continue;
+                }
+
+                items.Add(new UploadItem
+                {
+                    AccountId = account.Wxid,
+                    SourcePath = file,
+                    RelativePath = relativePath,
+                    ContentKind = InferContentKind(relativePath)
+                });
+            }
+
+            return items;
+        }
+
+        /// <summary>file | media | key 内容类型推断。</summary>
+        public static string InferContentKind(string relativePath)
+        {
+            var normalized = (relativePath ?? string.Empty).Replace('\\', '/').ToLowerInvariant();
+            if (normalized.StartsWith("keys/", StringComparison.Ordinal))
+            {
+                return "key";
+            }
+            if (normalized.EndsWith(".dat", StringComparison.Ordinal)
+                || normalized.Contains("/image/")
+                || normalized.Contains("/msgimg/"))
+            {
+                return "media";
+            }
+            return "file";
+        }
+
+        /// <summary>checkpoint 键：账号 + 正斜杠相对路径。</summary>
+        public static string GetCheckpointKey(string accountId, string relativePath)
+        {
+            return accountId + "/" + (relativePath ?? string.Empty).Replace('\\', '/');
+        }
+
+        /// <summary>db_storage 下的数据库文件（.db 及其 WAL/SHM/JOURNAL 旁车）。</summary>
+        public static bool IsDatabaseSyncCandidate(string relativePath)
+        {
+            var normalized = (relativePath ?? string.Empty).Replace('\\', '/').ToLowerInvariant();
+            if (!normalized.StartsWith("db_storage/", StringComparison.Ordinal))
+            {
+                return false;
+            }
+            return IsDatabaseFileName(normalized);
+        }
+
+        /// <summary>WAL/SHM/JOURNAL 归并到主库相对路径。</summary>
+        public static string GetPrimaryDatabaseRelativePath(string relativePath)
+        {
+            var normalized = (relativePath ?? string.Empty).Replace('\\', '/');
+            foreach (var suffix in DatabaseFileSuffixes)
+            {
+                if (normalized.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return normalized.Substring(0, normalized.Length - suffix.Length);
+                }
+            }
+            return normalized;
+        }
+
+        private static readonly string[] DatabaseFileSuffixes =
+        {
+            "-wal", "-shm", "-journal"
+        };
+
+        private static bool IsDatabaseFileName(string normalizedPath)
+        {
+            var fileName = Path.GetFileName(normalizedPath).ToLowerInvariant();
+            if (fileName.EndsWith(".db", StringComparison.Ordinal)
+                || fileName.EndsWith(".kvdb", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            foreach (var suffix in DatabaseFileSuffixes)
+            {
+                if (fileName.EndsWith(suffix + ".db", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static IEnumerable<string> EnumerateFiles(string root)
+        {
+            var stack = new Stack<string>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                var directory = stack.Pop();
+                string[] files;
+                try
+                {
+                    files = Directory.GetFiles(directory);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (var file in files)
+                {
+                    yield return file;
+                }
+
+                string[] subdirectories;
+                try
+                {
+                    subdirectories = Directory.GetDirectories(directory);
+                }
+                catch
+                {
+                    continue;
+                }
+                foreach (var subdirectory in subdirectories)
+                {
+                    stack.Push(subdirectory);
+                }
+            }
+        }
+
+        private static string GetRelativePath(string root, string path)
+        {
+            var fullRoot = root.TrimEnd('\\', '/') + "\\";
+            var fullPath = Path.GetFullPath(path);
+            if (fullPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                return fullPath.Substring(fullRoot.Length);
+            }
+            return null;
+        }
+
+        private static string ToForwardSlashes(string path)
+        {
+            return path == null ? null : path.Replace('\\', '/');
+        }
+    }
+}

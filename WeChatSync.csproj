@@ -50,22 +50,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="AccountKeyStatusStore.cs" />
-    <Compile Include="AccountDiscoveryService.cs" />
-    <Compile Include="BackupSyncService.cs" />
-    <Compile Include="CurrentAccountKeyGate.cs" />
-    <Compile Include="DatabaseRowReader.cs" />
-    <Compile Include="DatabaseSecretStore.cs" />
-    <Compile Include="DatabaseSyncService.cs" />
-    <Compile Include="FileSyncPlanner.cs" />
-    <Compile Include="ImageSecretStore.cs" />
-    <Compile Include="ImageKeyService.cs" />
+    <Compile Include="AppServices.cs" />
+    <Compile Include="Log.cs" />
     <Compile Include="Program.cs" />
-    <Compile Include="SyncCheckpointStore.cs" />
     <Compile Include="SyncConfig.cs" />
-    <Compile Include="UploadClient.cs" />
-    <Compile Include="UploadQueue.cs" />
-    <Compile Include="WeChatCurrentAccountService.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -4,14 +4,13 @@ using System.IO;
 namespace WeChatSync
 {
     /// <summary>
-    /// 后台同步运行参数。默认值面向本机微信目录和本地 WeFlow 服务，
+    /// 后台同步运行参数。默认值面向本机微信目录和本地服务器，
     /// 环境变量覆盖用于测试、部署或临时切换服务端地址。
     /// </summary>
     public sealed class SyncConfig
     {
         public SyncConfig()
         {
-            // 默认路径覆盖新版微信常见的 xwechat_files 目录；老版目录由图片密钥扫描另行兜底。
             RootSearchPath = GetDefaultRootSearchPath();
             ServerBaseUrl = "http://127.0.0.1:5032";
             ServerAuthToken = string.Empty;
@@ -24,10 +23,14 @@ namespace WeChatSync
             UploadTimeout = TimeSpan.FromSeconds(60);
             EnableRealtimeWatch = true;
             DatabaseRowBatchSize = 1000;
+            UploadConcurrency = 8;
+            KeyRefreshInterval = TimeSpan.FromSeconds(60);
             ClientMachineId = Environment.MachineName;
         }
 
+        /// <summary>xwechat_files 根目录；不存在时由账号发现兜底全盘搜索。</summary>
         public string RootSearchPath { get; set; }
+
         public string ServerBaseUrl { get; set; }
         public string ServerAuthToken { get; set; }
         public string StateDirectory { get; set; }
@@ -36,11 +39,17 @@ namespace WeChatSync
         public TimeSpan UploadTimeout { get; set; }
         public bool EnableRealtimeWatch { get; set; }
         public int DatabaseRowBatchSize { get; set; }
+
+        /// <summary>文件上传并发上限，限制海量小文件上传时的连接数与磁盘压力。</summary>
+        public int UploadConcurrency { get; set; }
+
+        /// <summary>密钥链运行时重取周期；Weixin 未登录时持续重试。</summary>
+        public TimeSpan KeyRefreshInterval { get; set; }
+
         public string ClientMachineId { get; set; }
 
         public string CheckpointPath
         {
-            // checkpoint 与状态数据放在同一个状态目录，便于清理和迁移。
             get { return Path.Combine(StateDirectory, "sync-checkpoint.txt"); }
         }
 
@@ -49,19 +58,16 @@ namespace WeChatSync
             get { return Path.Combine(StateDirectory, "database-row-cursors.txt"); }
         }
 
+        /// <summary>DPAPI 加密的密钥缓存目录。</summary>
         public string SecretDirectory
         {
             get { return Path.Combine(StateDirectory, "secrets"); }
         }
 
-        public string ImageSecretDirectory
+        /// <summary>密钥版本文件本地留存目录（与服务器 keys/ 目录对应）。</summary>
+        public string KeyVersionDirectory
         {
-            get { return Path.Combine(StateDirectory, "image-secrets"); }
-        }
-
-        public string SnapshotDirectory
-        {
-            get { return Path.Combine(StateDirectory, "snapshots"); }
+            get { return Path.Combine(StateDirectory, "keys"); }
         }
 
         /// <summary>
@@ -76,19 +82,27 @@ namespace WeChatSync
             var state = Environment.GetEnvironmentVariable("WECHATSYNC_STATE_DIR");
             var rowBatchSize = Environment.GetEnvironmentVariable("WECHATSYNC_DB_ROW_BATCH_SIZE");
             var clientMachineId = Environment.GetEnvironmentVariable("WECHATSYNC_CLIENT_MACHINE_ID");
+            var concurrency = Environment.GetEnvironmentVariable("WECHATSYNC_UPLOAD_CONCURRENCY");
 
-            // 只覆盖显式提供的值，未设置项继续使用安全默认值。
             if (!string.IsNullOrWhiteSpace(root)) config.RootSearchPath = root;
             if (!string.IsNullOrWhiteSpace(server)) config.ServerBaseUrl = server.TrimEnd('/');
             if (!string.IsNullOrWhiteSpace(serverToken)) config.ServerAuthToken = serverToken.Trim();
             if (!string.IsNullOrWhiteSpace(state)) config.StateDirectory = state;
             if (!string.IsNullOrWhiteSpace(clientMachineId)) config.ClientMachineId = clientMachineId.Trim();
-            int parsedRowBatchSize;
+
+            int parsed;
             if (!string.IsNullOrWhiteSpace(rowBatchSize)
-                && int.TryParse(rowBatchSize, out parsedRowBatchSize)
-                && parsedRowBatchSize > 0)
+                && int.TryParse(rowBatchSize, out parsed)
+                && parsed > 0)
             {
-                config.DatabaseRowBatchSize = parsedRowBatchSize;
+                config.DatabaseRowBatchSize = parsed;
+            }
+            if (!string.IsNullOrWhiteSpace(concurrency)
+                && int.TryParse(concurrency, out parsed)
+                && parsed > 0
+                && parsed <= 64)
+            {
+                config.UploadConcurrency = parsed;
             }
 
             return config;
@@ -96,13 +110,18 @@ namespace WeChatSync
 
         private static string GetDefaultRootSearchPath()
         {
-            var userProfile = Environment.GetEnvironmentVariable("USERPROFILE");
-            if (string.IsNullOrWhiteSpace(userProfile))
+            // 新版微信默认数据目录在用户主目录下；老版在 Documents 下。
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var candidates = new[]
             {
-                userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                Path.Combine(home, "xwechat_files"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "xwechat_files")
+            };
+            foreach (var candidate in candidates)
+            {
+                if (Directory.Exists(candidate)) return candidate;
             }
-
-            return Path.Combine(userProfile, "Documents", "xwechat_files");
+            return candidates[0];
         }
     }
 }

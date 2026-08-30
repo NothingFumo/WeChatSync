@@ -33,7 +33,7 @@ namespace WeChatSync.KeyChain
         {
             LoadFromDisk();
             _refreshLoop = Task.Run(() => RefreshLoop(_cancellation.Token));
-            Log.Info("密钥仓库已启动");
+
         }
 
         /// <summary>取指定账号密钥；未获取到时返回 null（数据库同步被门控）。</summary>
@@ -47,7 +47,6 @@ namespace WeChatSync.KeyChain
                     : null;
             }
         }
-
 
         /// <summary>外部密钥源注入（测试/扩展密钥提供方），立即落盘。</summary>
         public void Seed(WeChatKeyResult key)
@@ -96,7 +95,7 @@ namespace WeChatSync.KeyChain
                         if (isNew)
                         {
                             SaveToDisk(result);
-                            Log.Info(string.Format("密钥已获取: wxid={0} dbKey={1}…", result.WxId, SafePrefix(result.DbKey)));
+
                             var handler = KeyRefreshed;
                             if (handler != null)
                             {
@@ -107,7 +106,7 @@ namespace WeChatSync.KeyChain
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn("密钥刷新失败: " + ex.Message);
+
                 }
 
                 try
@@ -149,7 +148,7 @@ namespace WeChatSync.KeyChain
             }
             catch (Exception ex)
             {
-                Log.Warn("密钥落盘失败: " + ex.Message);
+
             }
         }
 
@@ -196,7 +195,7 @@ namespace WeChatSync.KeyChain
             }
             catch (Exception ex)
             {
-                Log.Warn("密钥缓存加载失败: " + ex.Message);
+
             }
         }
 

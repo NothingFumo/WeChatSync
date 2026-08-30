@@ -35,7 +35,7 @@ namespace WeChatSync.RowSync
         {
             _deployLoop = new Thread(DeployLoop) { IsBackground = true, Name = "AntiRevokeDeploy" };
             _deployLoop.Start();
-            Log.Info("防撤回部署服务已启动（服务端快照语义）");
+
         }
 
         private void DeployLoop()
@@ -48,7 +48,7 @@ namespace WeChatSync.RowSync
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn("防撤回部署异常: " + ex.Message);
+
                 }
                 _cancellation.Token.WaitHandle.WaitOne(_retryDelay);
             }
@@ -72,8 +72,7 @@ namespace WeChatSync.RowSync
                 }
                 var result = DeployAccount(key);
                 summary.Accounts.Add(result);
-                Log.Info(string.Format("防撤回部署[{0}]: 消息表 {1}, 新装触发器 {2}, 已装 {3}, 失败 {4}",
-                    result.WxId, result.Tables, result.Installed, result.AlreadyInstalled, result.Failed));
+
             }
             return summary;
         }
@@ -85,7 +84,7 @@ namespace WeChatSync.RowSync
             var accountDirectory = FindAccountDirectory(root, key.WxId);
             if (accountDirectory == null)
             {
-                Log.Warn("防撤回部署: 未找到账号目录 wxid=" + key.WxId);
+
                 result.Failed++;
                 return result;
             }
@@ -93,7 +92,7 @@ namespace WeChatSync.RowSync
             var sessionDbPath = FindSessionDb(Path.Combine(accountDirectory, "db_storage"));
             if (sessionDbPath == null)
             {
-                Log.Warn("防撤回部署: 未找到 session.db, 账号=" + key.WxId);
+
                 result.Failed++;
                 return result;
             }
@@ -121,7 +120,7 @@ namespace WeChatSync.RowSync
             }
             catch (Exception ex)
             {
-                Log.Warn("防撤回部署异常[" + key.WxId + "]: " + ex.Message);
+
                 result.Failed++;
             }
             return result;
@@ -153,7 +152,7 @@ namespace WeChatSync.RowSync
                 if (error != null)
                 {
                     result.Failed++;
-                    Log.Warn("防撤回: 归档表创建失败 " + tableName + ": " + error);
+
                     continue;
                 }
 
@@ -169,7 +168,7 @@ namespace WeChatSync.RowSync
                 if (error != null)
                 {
                     result.Failed++;
-                    Log.Warn("防撤回: 触发器创建失败 " + tableName + ": " + error);
+
                     continue;
                 }
 
@@ -225,7 +224,7 @@ namespace WeChatSync.RowSync
                     }
                 }
             }
-            Log.Info("防撤回已卸载: " + wxid);
+
         }
 
         private static string FindAccountDirectory(string root, string wxid)

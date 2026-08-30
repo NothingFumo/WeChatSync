@@ -117,7 +117,7 @@ namespace WeChatSync
             }
             catch (Exception ex)
             {
-                Log.Warn("checkpoint 持久化失败: " + ex.Message);
+
             }
         }
     }

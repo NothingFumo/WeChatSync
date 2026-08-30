@@ -62,7 +62,7 @@ namespace WeChatSync
             {
                 _workers.Add(Task.Run(() => WorkerLoop()));
             }
-            Log.Info("上传队列已启动, 并发=" + _concurrency);
+
         }
 
         private async Task WorkerLoop()
@@ -87,11 +87,11 @@ namespace WeChatSync
                             RemoveKnown(item);
                             break;
                         }
-                        Log.Warn(string.Format("上传失败(非2xx): {0}/{1}", item.AccountId, item.RelativePath));
+
                     }
                     catch (Exception ex)
                     {
-                        Log.Warn(string.Format("上传异常: {0}/{1}: {2}", item.AccountId, item.RelativePath, ex.Message));
+
                     }
 
                     try

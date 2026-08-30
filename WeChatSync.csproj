@@ -61,7 +61,6 @@
     <Compile Include="KeyChain\KeyStore.cs" />
     <Compile Include="KeyChain\KeySyncService.cs" />
     <Compile Include="KeyChain\WeChatKeyExtractor.cs" />
-    <Compile Include="Log.cs" />
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />

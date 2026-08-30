@@ -45,7 +45,7 @@ namespace WeChatSync.RowSync
         public void Start()
         {
             _worker = Task.Run(() => WorkerLoop());
-            Log.Info("数据库行级同步已启动, batch=" + _config.DatabaseRowBatchSize);
+
         }
 
         /// <summary>镜像服务 db 文件变更回调（accountId, 主库相对路径, 主库绝对路径）。</summary>
@@ -135,7 +135,7 @@ namespace WeChatSync.RowSync
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn(string.Format("行级同步异常: {0}/{1}: {2}", item.AccountId, item.DatabaseRelativePath, ex.Message));
+
                     await DelayRetry(token).ConfigureAwait(false);
                 }
                 finally
@@ -161,10 +161,10 @@ namespace WeChatSync.RowSync
                     if (result.Error != null && result.Error.Contains("密钥不可用"))
                     {
                         item.RowReadStatus = "not_configured";
-                        Log.Info("密钥门控: " + result.Error);
+
                         return;
                     }
-                    Log.Warn(string.Format("行读取失败: {0}/{1}: {2}", item.AccountId, item.DatabaseRelativePath, result.Error));
+
                     await DelayRetry(token).ConfigureAwait(false);
                     continue;
                 }
@@ -179,7 +179,7 @@ namespace WeChatSync.RowSync
                 var uploaded = await _client.UploadDatabaseChangesAsync(item, token).ConfigureAwait(false);
                 if (!uploaded)
                 {
-                    Log.Warn(string.Format("行级载荷上传失败(非2xx): {0}/{1}", item.AccountId, item.DatabaseRelativePath));
+
                     await DelayRetry(token).ConfigureAwait(false);
                     continue;
                 }

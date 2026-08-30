@@ -27,7 +27,7 @@ namespace WeChatSync
 
         public void Start()
         {
-            _uploadClient = new HttpUploadClient(_config.ServerBaseUrl, _config.UploadTimeout);
+            _uploadClient = new HttpUploadClient(_config.ServerBaseUrl, _config.UploadTimeout, _config.ServerAuthToken, fileTimeout: _config.UploadFileTimeout);
             _checkpoint = new SyncCheckpointStore(_config.CheckpointPath);
             _queue = new UploadQueue(_uploadClient, _checkpoint, _config.UploadConcurrency, _config.RetryDelay);
             _queue.Start();

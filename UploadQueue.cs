@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -70,6 +71,7 @@ namespace WeChatSync
             var token = _cancellation.Token;
             foreach (var item in _pending.GetConsumingEnumerable(token))
             {
+                var consecutiveFailures = 0;
                 while (!token.IsCancellationRequested)
                 {
                     try
@@ -87,11 +89,25 @@ namespace WeChatSync
                             RemoveKnown(item);
                             break;
                         }
-
                     }
                     catch (Exception ex)
                     {
+                        // 网络/超时类异常：可重试
+                    }
 
+                    // 不可重试：源文件已删除（微信清理/撤回附件）→ 放弃该项，避免僵尸重试占死 worker
+                    if (!File.Exists(item.SourcePath))
+                    {
+                        RemoveKnown(item);
+                        break;
+                    }
+
+                    // 连续失败上限：超过 10 次放弃（避免服务端永久 4xx/5xx 占死 worker）
+                    consecutiveFailures++;
+                    if (consecutiveFailures >= 10)
+                    {
+                        RemoveKnown(item);
+                        break;
                     }
 
                     try

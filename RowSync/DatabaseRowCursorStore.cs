@@ -9,6 +9,9 @@ namespace WeChatSync.RowSync
     /// <summary>
     /// 每表独立持久化的 rowid 游标，重启后继续读新增行。
     /// 格式：rowId\tbase64(accountId/dbRelPath/table)
+    /// 已知盲区：SQLite rowid 在删除最大行后可能被重用（rowid 游标跳过重用的行）。
+    /// 撤回场景由防撤回触发器归档表兜底（归档表只插入不删，rowid 单调）；
+    /// 微信正常不删普通消息行，风险可接受。
     /// </summary>
     public sealed class DatabaseRowCursorStore
     {

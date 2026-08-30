@@ -23,6 +23,8 @@ namespace WeChatSync.RowSync
         private readonly TimeSpan _retryDelay;
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly ManualResetEventSlim _deployRequested = new ManualResetEventSlim(false);
+        private readonly object _throttleSync = new object();
+        private DateTime _lastRequestAt = DateTime.MinValue;
         private Thread _deployLoop;
 
         public AntiRevokeDeployer(SyncConfig config, KeyStore keyStore)
@@ -39,9 +41,20 @@ namespace WeChatSync.RowSync
 
         }
 
-        /// <summary>请求立即补装（新消息表出现时由文件事件触发，缩小保护窗口）。</summary>
+        /// <summary>
+        /// 请求立即补装（新消息表出现时由文件事件触发，缩小保护窗口）。
+        /// 节流：每条消息写事件都会触发，至少间隔 60s 才唤醒一次部署。
+        /// </summary>
         public void RequestDeploy()
         {
+            lock (_throttleSync)
+            {
+                if (DateTime.UtcNow - _lastRequestAt < TimeSpan.FromSeconds(60))
+                {
+                    return;
+                }
+                _lastRequestAt = DateTime.UtcNow;
+            }
             _deployRequested.Set();
         }
 

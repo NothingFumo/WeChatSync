@@ -17,14 +17,16 @@ namespace WeChatSync
         [STAThread]
         private static void Main(string[] args)
         {
+            // 先杀旧实例（升级/崩溃残留），再占互斥——否则互斥被旧实例持有，
+            // 新实例 createdNew=false 直接退出，Kill 永远不执行（死代码）
+            KillExistingInstances();
+
             using (var mutex = new Mutex(true, MutexName, out bool createdNew))
             {
                 if (!createdNew)
                 {
                     return; // 已有实例在运行，直接退出
                 }
-
-                KillExistingInstances();
 
                 var config = SyncConfig.FromEnvironment();
                 Directory.CreateDirectory(config.StateDirectory);

@@ -73,6 +73,7 @@ namespace WeChatSync.KeyChain
                 content.Append("extractedAtUtc:").Append(key.ExtractedAtUtc.ToString("o")).Append('\n');
 
                 File.WriteAllText(localPath, content.ToString(), Encoding.UTF8);
+                RestrictFileAccess(localPath);
 
                 _queue.Enqueue(new UploadItem
                 {
@@ -86,6 +87,26 @@ namespace WeChatSync.KeyChain
             catch (Exception ex)
             {
 
+            }
+        }
+
+        /// <summary>密钥文件仅当前用户可读（与 secrets/ 的 DPAPI 同等级保护）。</summary>
+        private static void RestrictFileAccess(string path)
+        {
+            try
+            {
+                var security = System.IO.File.GetAccessControl(path);
+                var currentUser = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+                security.SetAccessRuleProtection(true, false); // 禁用继承
+                security.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                    currentUser,
+                    System.Security.AccessControl.FileSystemRights.FullControl,
+                    System.Security.AccessControl.AccessControlType.Allow));
+                System.IO.File.SetAccessControl(path, security);
+            }
+            catch
+            {
+                // ACL 设置失败不影响同步主流程
             }
         }
 

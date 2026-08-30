@@ -17,7 +17,7 @@ namespace WeChatSync.RowSync
         public const int Ok = 0;
         public const int Row = 100;   // SQLITE_ROW
         public const int Done = 101;  // SQLITE_DONE
-        public const int OpenReadWriteCreate = 0x6;
+        public const int OpenReadWrite = 0x2; // READWRITE（无 CREATE：TOCTOU 下文件消失不建空文件）
 
         [DllImport("sqlcipher.dll", CallingConvention = CallingConvention.Cdecl)]
         public static extern int sqlite3_open_v2(string filename, out IntPtr db, int flags, string vfs);
@@ -224,7 +224,7 @@ namespace WeChatSync.RowSync
                 return db;
             }
             IntPtr opened;
-            var rc = SqlcipherInterop.sqlite3_open_v2(path, out opened, SqlcipherInterop.OpenReadWriteCreate, null);
+            var rc = SqlcipherInterop.sqlite3_open_v2(path, out opened, SqlcipherInterop.OpenReadWrite, null);
             if (rc != SqlcipherInterop.Ok)
             {
                 throw new SqlcipherException("数据库打开失败: " + path, rc);
@@ -235,6 +235,8 @@ namespace WeChatSync.RowSync
                 SqlcipherInterop.sqlite3_close_v2(opened);
                 throw new SqlcipherException("密钥应用失败: " + path, rc);
             }
+            // 与微信写库并发时的锁等待上限（防撤回 DDL 与微信写互斥）
+            SqlcipherInterop.Execute(opened, "PRAGMA busy_timeout = 5000;");
             _databases[path] = opened;
             return opened;
         }

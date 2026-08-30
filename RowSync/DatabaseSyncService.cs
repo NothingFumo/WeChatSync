@@ -158,10 +158,10 @@ namespace WeChatSync.RowSync
                 var connection = GetOrOpenRowConnection(item);
                 if (connection == null)
                 {
+                    // 连接不可用（微信未启动/目录缺失）：让位等下一个 db 事件，避免单 worker 15s 自旋阻塞全部账号
                     item.RowReadStatus = "failed";
                     item.RowReadError = "数据库连接不可用";
-                    await DelayRetry(token).ConfigureAwait(false);
-                    continue;
+                    return;
                 }
 
                 DatabaseRowReadResult result;
@@ -255,11 +255,17 @@ namespace WeChatSync.RowSync
                 _rowConnectionAccount = item.AccountId;
                 return _rowConnection;
             }
-            catch (Exception ex)
+            catch (SqlcipherException)
             {
-                // 打开/解密失败（密钥失效或库异常）→ 标记密钥失效触发重新提取
+                // 打开/解密失败（密钥失效）→ 标记失效触发重新提取
                 _rowConnection = null;
                 _keyStore.InvalidateKey(item.AccountId);
+                return null;
+            }
+            catch (Exception)
+            {
+                // 账号目录/session.db 缺失等非密钥问题：不触发失效（避免 InvalidateKey 抖动）
+                _rowConnection = null;
                 return null;
             }
         }

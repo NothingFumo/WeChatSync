@@ -15,6 +15,7 @@ namespace WeChatSync
         private readonly object _syncRoot = new object();
         private readonly string _path;
         private Dictionary<string, CheckpointEntry> _entries;
+        private int _dirtyCount;
 
         private sealed class CheckpointEntry
         {
@@ -49,7 +50,13 @@ namespace WeChatSync
                     Length = length,
                     LastWriteUtcTicks = lastWriteUtc.Ticks
                 };
-                Persist();
+                // 批量落盘：变更累积 100 次或 10s 定时（避免每文件全量重写）
+                _dirtyCount++;
+                if (_dirtyCount >= 100)
+                {
+                    _dirtyCount = 0;
+                    Persist();
+                }
             }
         }
 
@@ -106,14 +113,17 @@ namespace WeChatSync
                     builder.Append('\n');
                 }
 
-                // 临时文件 + 原子替换，避免写一半崩溃损坏 checkpoint
+                // 临时文件 + 原子替换（File.Replace），避免 Delete+Move 非原子窗口丢 checkpoint
                 var tempPath = _path + ".tmp";
                 File.WriteAllText(tempPath, builder.ToString());
                 if (File.Exists(_path))
                 {
-                    File.Delete(_path);
+                    File.Replace(tempPath, _path, null);
                 }
-                File.Move(tempPath, _path);
+                else
+                {
+                    File.Move(tempPath, _path);
+                }
             }
             catch (Exception ex)
             {

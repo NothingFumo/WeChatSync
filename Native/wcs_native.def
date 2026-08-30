@@ -1,8 +1,0 @@
-EXPORTS
-    wcs_init
-    wcs_shutdown
-    wcs_open_account
-    wcs_close_account
-    wcs_list_tables
-    wcs_read_rows
-    wcs_free_string

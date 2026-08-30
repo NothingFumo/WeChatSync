@@ -83,7 +83,6 @@ namespace WeChatSync
             }
 
             var planned = 0;
-            var skipped = 0;
             foreach (var account in accounts)
             {
                 EnsureWatcher(account);
@@ -101,7 +100,6 @@ namespace WeChatSync
                     NotifyDatabaseChanged(account.Wxid, dbFile.Key, dbFile.Value);
                     planned++;
                 }
-                skipped += items.Count;
             }
 
         }

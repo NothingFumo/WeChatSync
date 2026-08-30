@@ -2,7 +2,7 @@ package com.wechatsync.server.sync
 
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.storage.StorageLayout
-import io.ktor.server.routing.Routing
+import io.ktor.server.routing.Route
 
 /**
  * POST /api/sync/database-changes:数据库行级变更同步。
@@ -14,7 +14,7 @@ import io.ktor.server.routing.Routing
  * - hasMoreRows / changeKind / rowReadStatus / rowReadError:读取状态
  * 落盘:data/accounts/<wxid>/db/<path>.sqlite(明文重建库)
  */
-fun Routing.databaseSyncRoutes(
+fun Route.databaseSyncRoutes(
     config: ServerConfig,
     layout: StorageLayout,
 ) {

@@ -389,6 +389,7 @@ class WebQueries(private val layout: StorageLayout) {
 
     /** 图片:mirror/msg/attach/{sessionMd5}/{yyyy-MM}/Img/{md5}.dat,优先高清,回退缩略图 */
     fun resolveImageDat(wxid: String, session: String, md5: String, createTime: Long?): Path? {
+        if (!StorageLayout.MD5_PATTERN.matches(md5)) return null
         val sessionDir = md5Hex(session)
         val month = createTime?.let { java.time.Instant.ofEpochSecond(it).toString().substring(0, 7) }
         val base = layout.mirrorDir(wxid).resolve("msg/attach/$sessionDir")
@@ -405,6 +406,7 @@ class WebQueries(private val layout: StorageLayout) {
 
     /** 视频:mirror/msg/video/{yyyy-MM}/{md5}.mp4(未加密) */
     fun resolveVideoFile(wxid: String, md5: String, createTime: Long?): Path? {
+        if (!StorageLayout.MD5_PATTERN.matches(md5)) return null
         val base = layout.mirrorDir(wxid).resolve("msg/video")
         val month = createTime?.let { java.time.Instant.ofEpochSecond(it).toString().substring(0, 7) }
         val candidates = mutableListOf<Path>()
@@ -417,6 +419,7 @@ class WebQueries(private val layout: StorageLayout) {
     /** 头像:mirror/temp/head_image/{md5}(无扩展名) */
     fun resolveAvatar(wxid: String, md5: String?): Path? {
         if (md5.isNullOrBlank()) return null
+        if (!StorageLayout.MD5_PATTERN.matches(md5)) return null
         val base = layout.mirrorDir(wxid).resolve("temp/head_image")
         val exact = base.resolve(md5)
         if (Files.isRegularFile(exact)) return exact

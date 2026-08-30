@@ -3,6 +3,7 @@ package com.wechatsync.server
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
+import com.wechatsync.server.sync.TooLargeBodyException
 import com.wechatsync.server.sync.syncRoutes
 import com.wechatsync.server.storage.StorageLayout
 import com.wechatsync.server.web.webRoutes
@@ -17,6 +18,7 @@ import io.ktor.server.plugins.calllogging.CallLogging
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.header
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -39,7 +41,11 @@ fun main() {
     } else {
         log.info("管理密码已设置,网页端登录 http://<host>:${config.port}/")
     }
-    log.info("同步 API Bearer token: ${config.syncToken}")
+    if (config.syncTokenFresh) {
+        log.info("同步 API Bearer token(仅本次显示,已持久化于 server.properties): ${config.syncToken}")
+    } else {
+        log.info("同步 API Bearer token 已持久化,见 data/server.properties")
+    }
     embeddedServer(Netty, port = config.port, host = config.host, module = { module(config) }).start(wait = true)
 }
 
@@ -48,16 +54,27 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val auth = AdminAuth(config)
     val layout = StorageLayout(config.dataDir)
 
-    install(CallLogging)
+    install(CallLogging) {
+        format { call ->
+            val uri = call.request.local.uri.substringBefore('?')
+            "${call.request.httpMethod.value} $uri"
+        }
+    }
     install(ContentNegotiation) {
         json(Json { ignoreUnknownKeys = true })
     }
     install(StatusPages) {
+        exception<TooLargeBodyException> { call, _ ->
+            call.respond(HttpStatusCode.PayloadTooLarge, ErrorResponse("请求体超过上限"))
+        }
         exception<Throwable> { call, cause ->
             log.error("请求处理异常: ${call.request.local.uri}", cause)
-            call.respond(HttpStatusCode.InternalServerError, ErrorResponse(cause.message ?: "internal error"))
+            call.respond(HttpStatusCode.InternalServerError, ErrorResponse("internal error"))
         }
     }
+
+    // 登录失败限速:每 IP 连续 5 次失败锁定 5 分钟(内存态)
+    val loginAttempts = java.util.concurrent.ConcurrentHashMap<String, LoginAttempt>()
 
     routing {
         get("/api/health") {
@@ -66,11 +83,23 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
 
         // ---- 网页端认证 ----
         post("/api/web/login") {
+            val ip = call.request.local.remoteHost
+            val attempt = loginAttempts.getOrPut(ip) { LoginAttempt(0, 0L) }
+            if (attempt.lockedUntil > System.currentTimeMillis()) {
+                call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("尝试过于频繁,请稍后再试"))
+                return@post
+            }
             val body = runCatching { call.receive<LoginRequest>() }.getOrNull()
             if (body == null || !auth.verifyPassword(body.password)) {
+                attempt.count++
+                if (attempt.count >= 5) {
+                    attempt.lockedUntil = System.currentTimeMillis() + 5 * 60_000L
+                    attempt.count = 0
+                }
                 call.respond(HttpStatusCode.Unauthorized, ErrorResponse("密码错误"))
                 return@post
             }
+            loginAttempts.remove(ip)
             call.respond(LoginResponse(auth.createSession()))
         }
 
@@ -132,3 +161,6 @@ data class LoginResponse(val token: String)
 
 @Serializable
 data class OkResponse(val ok: Boolean)
+
+/** 登录失败计数与锁定(按 IP,内存态) */
+data class LoginAttempt(var count: Int, var lockedUntil: Long)

@@ -47,13 +47,21 @@ fun Route.databaseSyncRoutes(
             call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 X-Account"))
             return@post
         }
-        val body = runCatching { call.receive<DatabaseChangesRequest>() }.getOrElse { e ->
-            call.respond(HttpStatusCode.BadRequest, ErrorResponse("请求体解析失败: ${e.message}"))
+        if (!com.wechatsync.server.storage.StorageLayout.isValidAccount(account)) {
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法账号标识"))
+            return@post
+        }
+        val body = runCatching { call.receive<DatabaseChangesRequest>() }.getOrElse {
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("请求体解析失败"))
             return@post
         }
         val dbPath = layout.resolveDbTarget(account, body.databaseRelativePath)
         if (dbPath == null) {
             call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 databaseRelativePath"))
+            return@post
+        }
+        if (body.rows.size > MAX_ROWS_PER_BATCH) {
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("单批行数超过上限"))
             return@post
         }
 
@@ -116,3 +124,6 @@ fun Map<String, JsonElement>.toJdbcMap(): Map<String, Any?> = mapValues { (_, v)
         else -> v.toString()
     }
 }
+
+/** 单批行数上限(防 JSON 全量驻留内存放大) */
+private const val MAX_ROWS_PER_BATCH = 100_000

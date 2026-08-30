@@ -7,6 +7,7 @@ import com.wechatsync.server.storage.StorageLayout
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
+import io.ktor.utils.io.writeFully
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.request.header
 import io.ktor.server.request.receive
@@ -103,6 +104,10 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 session/md5"))
                 return@get
             }
+            if (!com.wechatsync.server.storage.StorageLayout.MD5_PATTERN.matches(md5)) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 md5"))
+                return@get
+            }
             val accountKeys = keys.latest(wxid)
             if (accountKeys?.imageXorKey == null) {
                 call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("缺少图片解密密钥"))
@@ -135,12 +140,29 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 md5"))
                 return@get
             }
+            if (!com.wechatsync.server.storage.StorageLayout.MD5_PATTERN.matches(md5)) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 md5"))
+                return@get
+            }
             val file = queries.resolveVideoFile(wxid, md5, createTime)
                 ?: run {
                     call.respond(HttpStatusCode.NotFound, ErrorResponse("视频文件未同步"))
                     return@get
                 }
-            call.respondBytes(Files.readAllBytes(file), ContentType.Video.MP4)
+            call.respond(object : OutgoingContent.WriteChannelContent() {
+                override val contentType = ContentType.Video.MP4
+                override val contentLength: Long? = Files.size(file)
+                override suspend fun writeTo(channel: io.ktor.utils.io.ByteWriteChannel) {
+                    Files.newInputStream(file).use { ins ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            channel.writeFully(buf, 0, n)
+                        }
+                    }
+                }
+            })
         }
 
         get("/{wxid}/avatar") {
@@ -152,10 +174,12 @@ fun Route.webRoutes(
                     return@get
                 }
             call.response.headers.append("Cache-Control", "public, max-age=86400")
-            call.respondBytes(
-                runCatching { Files.readAllBytes(file) }.getOrNull() ?: ByteArray(0),
-                ContentType.Image.JPEG,
-            )
+            val avatarBytes = runCatching { Files.readAllBytes(file) }.getOrNull()
+            if (avatarBytes == null) {
+                call.respond(HttpStatusCode.NotFound, ErrorResponse("头像读取失败"))
+                return@get
+            }
+            call.respondBytes(avatarBytes, ContentType.Image.JPEG)
         }
     }
 }

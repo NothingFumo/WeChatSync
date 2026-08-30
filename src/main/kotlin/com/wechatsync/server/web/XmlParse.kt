@@ -6,7 +6,7 @@ package com.wechatsync.server.web
  */
 object XmlParse {
 
-    private val TAG_CACHE = HashMap<String, Regex>()
+    private val TAG_CACHE = java.util.concurrent.ConcurrentHashMap<String, Regex>()
 
     /** 提取 <tag>...</tag> 的文本内容 */
     fun value(xml: String, tag: String): String? {

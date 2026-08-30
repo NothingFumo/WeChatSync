@@ -240,7 +240,9 @@ namespace WeChatSync.RowSync
             }
             catch (Exception ex)
             {
+                // 打开/解密失败（密钥失效或库异常）→ 标记密钥失效触发重新提取
                 _rowConnection = null;
+                _keyStore.InvalidateKey(item.AccountId);
                 return null;
             }
         }

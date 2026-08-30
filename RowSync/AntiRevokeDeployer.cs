@@ -123,9 +123,14 @@ namespace WeChatSync.RowSync
                     }
                 }
             }
+            catch (SqlcipherException ex)
+            {
+                // 打开/解密失败（密钥失效）→ 标记失效触发重新提取
+                _keyStore.InvalidateKey(key.WxId);
+                result.Failed++;
+            }
             catch (Exception ex)
             {
-
                 result.Failed++;
             }
             return result;

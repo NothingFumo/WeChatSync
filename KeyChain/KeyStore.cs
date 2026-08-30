@@ -19,6 +19,7 @@ namespace WeChatSync.KeyChain
         private readonly Dictionary<string, WeChatKeyResult> _byWxid =
             new Dictionary<string, WeChatKeyResult>(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private readonly ManualResetEventSlim _keyInvalidated = new ManualResetEventSlim(false);
         private Task _refreshLoop;
 
         /// <summary>新账号密钥或密钥变化时触发（供密钥同步服务上传服务器）。</summary>
@@ -61,9 +62,24 @@ namespace WeChatSync.KeyChain
             var consecutiveFailures = 0;
             while (!token.IsCancellationRequested)
             {
+                // dbKey 生成后不变：已有 key → 只等待失效信号，不周期提取
+                if (HasAllKeys())
+                {
+                    try
+                    {
+                        _keyInvalidated.Wait(token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    _keyInvalidated.Reset();
+                    continue;
+                }
+
+                // 缺 key（启动无缓存 / 失效后）：检测微信 → 完整提取一次
                 try
                 {
-                    // 轻量进程检测前置：微信未运行不做完整提取（保持 60s 周期，启动后快速恢复）
                     if (!WeChatKeyExtractor.IsWeixinRunning())
                     {
                         consecutiveFailures = 0;
@@ -71,48 +87,79 @@ namespace WeChatSync.KeyChain
                         continue;
                     }
 
-                    // Weixin 运行中：完整提取；版本不兼容等失败计入退避
                     var result = WeChatKeyExtractor.Extract();
                     if (result != null && !string.IsNullOrWhiteSpace(result.WxId))
                     {
-                        bool isNew;
                         lock (_syncRoot)
                         {
-                            WeChatKeyResult existing;
-                            isNew = !_byWxid.TryGetValue(result.WxId, out existing)
-                                    || !string.Equals(existing.DbKey, result.DbKey, StringComparison.OrdinalIgnoreCase);
-                            if (isNew)
-                            {
-                                _byWxid[result.WxId] = result;
-                            }
+                            _byWxid[result.WxId] = result;
                         }
-
-                        if (isNew)
+                        SaveToDisk(result);
+                        consecutiveFailures = 0;
+                        var handler = KeyRefreshed;
+                        if (handler != null)
                         {
-                            SaveToDisk(result);
-
-                            var handler = KeyRefreshed;
-                            if (handler != null)
-                            {
-                                handler(this, result);
-                            }
+                            handler(this, result);
                         }
+                    }
+                    else
+                    {
+                        consecutiveFailures++;
                     }
                 }
                 catch (Exception ex)
                 {
-
+                    consecutiveFailures++;
                 }
 
+                // 提取失败（版本不兼容等）退避，恢复后回正常周期
+                var interval = consecutiveFailures >= 3
+                    ? TimeSpan.FromMinutes(5)
+                    : _config.KeyRefreshInterval;
                 try
                 {
-                    await Task.Delay(_config.KeyRefreshInterval, token).ConfigureAwait(false);
+                    await Task.Delay(interval, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
             }
+        }
+
+        private bool HasAllKeys()
+        {
+            lock (_syncRoot)
+            {
+                return _byWxid.Count > 0;
+            }
+        }
+
+        /// <summary>
+        /// 标记密钥失效（消费方打开库失败时调用）：清除内存与磁盘缓存并唤醒提取循环。
+        /// dbKey 不变，重提取结果相同——缓存重建后恢复等待。
+        /// </summary>
+        public void InvalidateKey(string wxid)
+        {
+            lock (_syncRoot)
+            {
+                _byWxid.Remove(wxid ?? string.Empty);
+            }
+            if (!string.IsNullOrEmpty(wxid))
+            {
+                try
+                {
+                    var path = SecretPath(wxid);
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            _keyInvalidated.Set();
         }
 
         private string SecretPath(string wxid)
@@ -250,6 +297,7 @@ namespace WeChatSync.KeyChain
             {
                 // 取消时任务可能抛 OperationCanceledException
             }
+            _keyInvalidated.Dispose();
             _cancellation.Dispose();
         }
     }

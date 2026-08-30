@@ -18,6 +18,7 @@ namespace WeChatSync
         private KeySyncService _keySync;
         private DatabaseRowCursorStore _rowCursorStore;
         private DatabaseSyncService _databaseSync;
+        private AntiRevokeDeployer _antiRevoke;
 
         public AppServices(SyncConfig config)
         {
@@ -44,6 +45,9 @@ namespace WeChatSync
             _mirror.DatabaseFileChanged += _databaseSync.OnDatabaseFileChanged;
             _databaseSync.Start();
 
+            _antiRevoke = new AntiRevokeDeployer(_config, _keyStore);
+            _antiRevoke.Start();
+
             _mirror.Start();
         }
 
@@ -59,6 +63,11 @@ namespace WeChatSync
             {
                 _databaseSync.Dispose();
                 _databaseSync = null;
+            }
+            if (_antiRevoke != null)
+            {
+                _antiRevoke.Dispose();
+                _antiRevoke = null;
             }
             if (_keySync != null)
             {

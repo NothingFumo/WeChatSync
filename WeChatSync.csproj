@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="14.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
+  </PropertyGroup>
   <Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props')" />
+  <Import Project="$(MSBuildExtensionsPath)\Microsoft\NuGet\18.0\Microsoft.NuGet.props" Condition="Exists('$(MSBuildExtensionsPath)\Microsoft\NuGet\18.0\Microsoft.NuGet.props')" />
 
   <PropertyGroup>
     <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
@@ -63,7 +67,8 @@
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />
     <Compile Include="RowSync\DatabaseRowReader.cs" />
     <Compile Include="RowSync\DatabaseSyncService.cs" />
-    <Compile Include="RowSync\WcsInterop.cs" />
+    <Compile Include="RowSync\SqlcipherInterop.cs" />
+    <Compile Include="RowSync\AntiRevokeDeployer.cs" />
     <Compile Include="SyncCheckpointStore.cs" />
     <Compile Include="SyncConfig.cs" />
     <Compile Include="UploadClient.cs" />
@@ -75,15 +80,17 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="Resources\wcs_native.dll">
-      <Link>wcs_native.dll</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="Resources\WCDB.dll">
-      <Link>WCDB.dll</Link>
+    <Content Include="Resources\sqlcipher.dll">
+      <Link>sqlcipher.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
 
+  <!-- 传统 csproj + PackageReference：确保标准引用解析链完整（CoreCompileDependsOn 被环境预置污染时兜底） -->
+  <PropertyGroup>
+    <CoreCompileDependsOn>ResolveReferences;PrepareResources;$(CoreCompileDependsOn)</CoreCompileDependsOn>
+  </PropertyGroup>
+
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+  <Import Project="$(MSBuildExtensionsPath)\Microsoft\NuGet\18.0\Microsoft.NuGet.targets" Condition="Exists('$(MSBuildExtensionsPath)\Microsoft\NuGet\18.0\Microsoft.NuGet.targets')" />
 </Project>

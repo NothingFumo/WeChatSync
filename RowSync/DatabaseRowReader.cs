@@ -6,7 +6,6 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web.Script.Serialization;
 
 namespace WeChatSync.RowSync
 {
@@ -50,17 +49,18 @@ namespace WeChatSync.RowSync
     }
 
     /// <summary>
-    /// 通过 wcs_native.dll（WCDB 桥）打开微信账号数据库，按表 rowid 增量读取新增行。
-    /// native 访问串行化（WcsConnection.NativeLock 整段持锁）；
+    /// 通过微信同源 SQLCipher（sqlcipher.dll）按表 rowid 增量读取新增行。
+    /// 裸 SQL：WHERE rowid &gt; 游标 + ORDER BY + LIMIT 完整生效。
+    /// native 访问串行化（SqlcipherConnection.NativeLock 整段持锁）；
     /// WITHOUT ROWID 表无稳定游标，跳过。
     /// </summary>
-    public sealed class WcdbDatabaseRowReader
+    public sealed class SqlcipherRowReader
     {
-        private const string RowIdKey = "rowid";
+        private const string RowIdAlias = "wcdb_rowid";
         private readonly Func<string, string> _keyProvider;
 
         /// <param name="keyProvider">账号 → dbKey（无密钥返回 null，读取被门控）。</param>
-        public WcdbDatabaseRowReader(Func<string, string> keyProvider)
+        public SqlcipherRowReader(Func<string, string> keyProvider)
         {
             _keyProvider = keyProvider;
         }
@@ -99,7 +99,7 @@ namespace WeChatSync.RowSync
             var limit = maxRows > 0 ? maxRows : 1000;
             cancellationToken.ThrowIfCancellationRequested();
 
-            lock (WcsConnection.NativeLock)
+            lock (SqlcipherConnection.NativeLock)
             {
                 // account open 依赖 session.db；打开后按路径查询其他业务库
                 var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
@@ -110,9 +110,9 @@ namespace WeChatSync.RowSync
 
                 try
                 {
-                    using (var connection = WcsConnection.Open(sessionDbPath, key))
+                    using (var connection = SqlcipherConnection.Open(sessionDbPath, key))
                     {
-                        return ReadRowsFromOpenHandle(connection.Handle, item, cursorStore, limit, cancellationToken);
+                        return ReadRowsFromOpenHandle(connection, item, cursorStore, limit, cancellationToken);
                     }
                 }
                 catch (OperationCanceledException)
@@ -127,25 +127,24 @@ namespace WeChatSync.RowSync
         }
 
         private DatabaseRowReadResult ReadRowsFromOpenHandle(
-            long handle,
+            SqlcipherConnection connection,
             DatabaseSyncItem item,
             DatabaseRowCursorStore cursorStore,
             int maxRows,
             CancellationToken cancellationToken)
         {
-            // 表清单：sqlite_master（name + sql）
-            var tablesResult = ListTables(handle, item.PrimaryDatabasePath);
-            if (!tablesResult.Success)
-            {
-                return DatabaseRowReadResult.Fail(tablesResult.Error);
-            }
+            var db = connection.GetDatabase(item.PrimaryDatabasePath);
+
+            // 表清单（裸 SQL，条件完整生效）
+            var tables = SqlcipherInterop.Query(db,
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
 
             var rows = new List<DatabaseSyncedRow>();
             var schemaSqls = new List<string>();
             var tableWatermarks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var hasMoreRows = false;
 
-            foreach (var tableInfo in tablesResult.Tables)
+            foreach (var tableRow in tables)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (rows.Count >= maxRows)
@@ -154,16 +153,16 @@ namespace WeChatSync.RowSync
                     break;
                 }
 
-                var tableName = tableInfo.Name;
+                var tableName = ConvertToString(GetValue(tableRow, "name"));
                 if (string.IsNullOrWhiteSpace(tableName)) continue;
-                if (tableName.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase)) continue;
 
-                if (!string.IsNullOrWhiteSpace(tableInfo.SchemaSql))
+                var tableSchemaSql = GetValue(tableRow, "sql") == null ? null : Convert.ToString(GetValue(tableRow, "sql"), CultureInfo.InvariantCulture);
+                if (!string.IsNullOrWhiteSpace(tableSchemaSql))
                 {
-                    schemaSqls.Add(tableInfo.SchemaSql);
+                    schemaSqls.Add(tableSchemaSql);
                 }
-                if (tableInfo.SchemaSql != null
-                    && tableInfo.SchemaSql.IndexOf("WITHOUT ROWID", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (tableSchemaSql != null
+                    && tableSchemaSql.IndexOf("WITHOUT ROWID", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     continue; // 无稳定游标，先跳过
                 }
@@ -174,11 +173,14 @@ namespace WeChatSync.RowSync
                     : cursorStore.GetLastRowId(item.AccountId, item.DatabaseRelativePath, tableName);
                 var remaining = maxRows - rows.Count;
 
-                var tableRows = ReadRows(handle, item.PrimaryDatabasePath, tableName, lastRowId, remaining + 1);
-                if (tableRows == null)
-                {
-                    continue; // 单表读取失败不阻断其他表
-                }
+                var sql = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "SELECT rowid AS \"{0}\", * FROM {1} WHERE rowid > {2} ORDER BY rowid ASC LIMIT {3}",
+                    RowIdAlias,
+                    QuoteIdentifier(tableName),
+                    lastRowId,
+                    remaining + 1);
+                var tableRows = SqlcipherInterop.Query(db, sql);
                 if (tableRows.Count > remaining)
                 {
                     hasMoreRows = true;
@@ -188,8 +190,7 @@ namespace WeChatSync.RowSync
                 foreach (var rawRow in tableRows)
                 {
                     long rowId;
-                    object rowIdValue;
-                    if (!rawRow.TryGetValue(RowIdKey, out rowIdValue) || !TryConvertRowId(rowIdValue, out rowId))
+                    if (!TryConvertRowId(GetValue(rawRow, RowIdAlias), out rowId))
                     {
                         continue;
                     }
@@ -197,7 +198,7 @@ namespace WeChatSync.RowSync
                     var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                     foreach (var pair in rawRow)
                     {
-                        if (string.Equals(pair.Key, RowIdKey, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (string.Equals(pair.Key, RowIdAlias, StringComparison.OrdinalIgnoreCase)) continue;
                         values[pair.Key] = NormalizeJsonValue(pair.Value);
                     }
 
@@ -236,93 +237,6 @@ namespace WeChatSync.RowSync
             return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows, schemaSqls);
         }
 
-        private sealed class TableInfo
-        {
-            public string Name;
-            public string SchemaSql;
-        }
-
-        private sealed class TablesResult
-        {
-            public bool Success;
-            public string Error;
-            public List<TableInfo> Tables = new List<TableInfo>();
-        }
-
-        private static TablesResult ListTables(long handle, string dbPath)
-        {
-            var result = new TablesResult();
-            IntPtr jsonPtr;
-            var code = WcsInterop.WcsListTables(handle, dbPath, out jsonPtr);
-            if (code != 0 || jsonPtr == IntPtr.Zero)
-            {
-                result.Error = "WCDB 表清单查询失败: " + code;
-                return result;
-            }
-            try
-            {
-                var json = WcsInterop.PtrToStringUtf8(jsonPtr);
-                foreach (var row in DeserializeRows(json))
-                {
-                    var name = ConvertToString(GetValue(row, "name"));
-                    var sqlValue = GetValue(row, "sql");
-                    result.Tables.Add(new TableInfo
-                    {
-                        Name = name,
-                        SchemaSql = sqlValue == null ? null : Convert.ToString(sqlValue, CultureInfo.InvariantCulture)
-                    });
-                }
-                result.Success = true;
-                return result;
-            }
-            catch (Exception ex)
-            {
-                result.Error = "表清单解析失败: " + ex.Message;
-                return result;
-            }
-            finally
-            {
-                WcsInterop.WcsFreeString(jsonPtr);
-            }
-        }
-
-        /// <summary>rowid 增量读取；失败返回 null（调用方跳过该表）。</summary>
-        private static List<Dictionary<string, object>> ReadRows(long handle, string dbPath, string table, long afterRowid, int limit)
-        {
-            IntPtr jsonPtr;
-            var code = WcsInterop.WcsReadRows(handle, dbPath, table, afterRowid, limit, out jsonPtr);
-            if (code != 0 || jsonPtr == IntPtr.Zero)
-            {
-                return null;
-            }
-            try
-            {
-                return DeserializeRows(WcsInterop.PtrToStringUtf8(jsonPtr));
-            }
-            finally
-            {
-                WcsInterop.WcsFreeString(jsonPtr);
-            }
-        }
-
-        private static List<Dictionary<string, object>> DeserializeRows(string json)
-        {
-            var rows = new List<Dictionary<string, object>>();
-            if (string.IsNullOrWhiteSpace(json)) return rows;
-
-            var raw = new JavaScriptSerializer().DeserializeObject(json);
-            var array = raw as object[];
-            if (array == null) return rows;
-
-            foreach (var item in array)
-            {
-                var dictionary = item as IDictionary<string, object>;
-                if (dictionary == null) continue;
-                rows.Add(new Dictionary<string, object>(dictionary, StringComparer.OrdinalIgnoreCase));
-            }
-            return rows;
-        }
-
         private static string FindSessionDb(string dbStoragePath)
         {
             if (string.IsNullOrWhiteSpace(dbStoragePath) || !Directory.Exists(dbStoragePath)) return null;
@@ -331,7 +245,6 @@ namespace WeChatSync.RowSync
 
         private static string FindSessionDb(string directory, int depth)
         {
-            // 微信目录层级可能随版本变化，限制深度避免异常目录造成大范围递归
             if (depth > 5) return null;
 
             try
@@ -372,6 +285,11 @@ namespace WeChatSync.RowSync
             if (value is decimal) { rowId = Convert.ToInt64(value, CultureInfo.InvariantCulture); return true; }
             if (value is double) { rowId = Convert.ToInt64(value, CultureInfo.InvariantCulture); return true; }
             return long.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out rowId);
+        }
+
+        private static string QuoteIdentifier(string identifier)
+        {
+            return "\"" + (identifier ?? string.Empty).Replace("\"", "\"\"") + "\"";
         }
 
         private static object NormalizeJsonValue(object value)

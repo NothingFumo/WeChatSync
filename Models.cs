@@ -36,8 +36,8 @@ namespace WeChatSync
         {
             var json = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             json["databaseRelativePath"] = (DatabaseRelativePath ?? string.Empty).Replace('\\', '/');
-            json["table"] = TableName ?? string.Empty;
-            json["rowid"] = RowId;
+            json["tableName"] = TableName ?? string.Empty;
+            json["rowId"] = RowId;
             json["values"] = Values ?? new Dictionary<string, object>();
             return json;
         }
@@ -46,7 +46,7 @@ namespace WeChatSync
         public IDictionary<string, object> ToChangeRowObject()
         {
             var values = new Dictionary<string, object>(Values ?? new Dictionary<string, object>(), StringComparer.OrdinalIgnoreCase);
-            values["rowid"] = RowId;
+            values["rowId"] = RowId;
             return values;
         }
     }

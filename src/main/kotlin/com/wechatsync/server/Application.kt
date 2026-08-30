@@ -25,6 +25,8 @@ import io.ktor.server.routing.intercept
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.server.http.content.default
+import io.ktor.server.http.content.staticResources
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
@@ -102,6 +104,17 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
             syncRoutes(auth, config, layout)
         }
         webRoutes(auth, config, layout)
+
+        // ---- 网页前端(微信原生样式 SPA)----
+        staticResources("/static", "static")
+        get("/") {
+            val html = javaClass.getResource("/static/index.html")?.readText()
+                ?: run {
+                    call.respond(HttpStatusCode.NotFound, ErrorResponse("index not found"))
+                    return@get
+                }
+            call.respondText(html, io.ktor.http.ContentType.Text.Html)
+        }
     }
 }
 

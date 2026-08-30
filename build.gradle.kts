@@ -36,3 +36,9 @@ kotlin {
 application {
     mainClass.set("com.wechatsync.server.ApplicationKt")
 }
+
+tasks.test {
+    testLogging {
+        showStandardStreams = true
+    }
+}

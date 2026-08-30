@@ -28,6 +28,8 @@ namespace WeChatSync.RowSync
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private Task _worker;
         private readonly Func<string, string> _keyProvider;
+        private SqlcipherConnection _rowConnection;
+        private string _rowConnectionAccount;
 
         public DatabaseSyncService(SyncConfig config, IDatabaseSyncClient client, KeyStore keyStore, DatabaseRowCursorStore cursorStore)
         {
@@ -152,7 +154,17 @@ namespace WeChatSync.RowSync
         {
             while (!token.IsCancellationRequested)
             {
-                var result = await reader.ReadRowsAsync(item, _cursorStore, _config.DatabaseRowBatchSize, token).ConfigureAwait(false);
+                // 长连接复用：连接失效（微信重启/文件锁）时重建，避免每批 KDF 重派生
+                var connection = GetOrOpenRowConnection(item);
+                if (connection == null)
+                {
+                    item.RowReadStatus = "failed";
+                    item.RowReadError = "数据库连接不可用";
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                var result = await reader.ReadRowsAsync(item, _cursorStore, _config.DatabaseRowBatchSize, connection, token).ConfigureAwait(false);
                 if (!result.Success)
                 {
                     // 密钥缺失等门控场景：标记 not_configured 并让位，避免空转刷错误日志
@@ -198,6 +210,68 @@ namespace WeChatSync.RowSync
             }
         }
 
+        private SqlcipherConnection GetOrOpenRowConnection(DatabaseSyncItem item)
+        {
+            if (_rowConnection != null
+                && string.Equals(_rowConnectionAccount, item.AccountId, StringComparison.OrdinalIgnoreCase))
+            {
+                return _rowConnection;
+            }
+            try
+            {
+                if (_rowConnection != null)
+                {
+                    _rowConnection.Dispose();
+                    _rowConnection = null;
+                }
+                var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
+                if (string.IsNullOrWhiteSpace(sessionDbPath))
+                {
+                    return null;
+                }
+                var key = _keyProvider(item.AccountId);
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    return null;
+                }
+                _rowConnection = SqlcipherConnection.Open(sessionDbPath, key);
+                _rowConnectionAccount = item.AccountId;
+                return _rowConnection;
+            }
+            catch (Exception ex)
+            {
+                _rowConnection = null;
+                return null;
+            }
+        }
+
+        private static string FindSessionDb(string dbStoragePath)
+        {
+            if (string.IsNullOrWhiteSpace(dbStoragePath) || !Directory.Exists(dbStoragePath)) return null;
+            return FindSessionDb(dbStoragePath, 0);
+        }
+
+        private static string FindSessionDb(string directory, int depth)
+        {
+            if (depth > 5) return null;
+            try
+            {
+                foreach (var file in Directory.GetFiles(directory, "session.db", SearchOption.TopDirectoryOnly))
+                {
+                    return file;
+                }
+                foreach (var childDirectory in Directory.GetDirectories(directory))
+                {
+                    var found = FindSessionDb(childDirectory, depth + 1);
+                    if (!string.IsNullOrWhiteSpace(found)) return found;
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
         private async Task DelayRetry(CancellationToken token)
         {
             try
@@ -212,6 +286,11 @@ namespace WeChatSync.RowSync
         public void Dispose()
         {
             _cancellation.Cancel();
+            if (_rowConnection != null)
+            {
+                _rowConnection.Dispose();
+                _rowConnection = null;
+            }
             try
             {
                 if (_worker != null)

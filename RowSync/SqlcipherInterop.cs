@@ -10,7 +10,7 @@ namespace WeChatSync.RowSync
     /// 裸 SQLite C API：解密（sqlite3_key）、任意 SQL（prepare/step/exec）、
     /// 触发器 DDL（OLD/NEW 引用完整支持）。
     /// 连接句柄生命周期由 <see cref="SqlcipherConnection"/> 管理；
-    /// native 访问须持 <see cref="SqlcipherConnection.NativeLock"/> 串行化。
+    /// 行级 worker 与防撤回部署各自持有独立连接（WAL 多连接并发安全）。
     /// </summary>
     internal static class SqlcipherInterop
     {
@@ -151,12 +151,13 @@ namespace WeChatSync.RowSync
                 case Text:
                     return PtrToStringUtf8(sqlite3_column_text(stmt, iCol));
                 case Blob:
+                    // BLOB 以 base64 字符串序列化（JavaScriptSerializer 无法直接表达 byte[]）
                     var length = sqlite3_column_bytes(stmt, iCol);
                     var ptr = sqlite3_column_blob(stmt, iCol);
                     if (length <= 0 || ptr == IntPtr.Zero) return null;
                     var bytes = new byte[length];
                     Marshal.Copy(ptr, bytes, 0, length);
-                    return bytes;
+                    return Convert.ToBase64String(bytes);
                 default:
                     return null;
             }
@@ -165,13 +166,11 @@ namespace WeChatSync.RowSync
 
     /// <summary>
     /// SQLCipher 连接：打开 + 密钥。数据库按路径缓存连接（同一密钥）。
-    /// sqlite3 连接非线程安全，所有访问须持 <see cref="NativeLock"/>。
+    /// sqlite3 连接非线程安全：行级 worker 与防撤回部署各自持有独立连接，
+    /// 单线程串行访问；多连接并发读同一库由 WAL 保证安全。
     /// </summary>
     internal sealed class SqlcipherConnection : IDisposable
     {
-        /// <summary>native 全局串行化锁。</summary>
-        internal static readonly object NativeLock = new object();
-
         private readonly Dictionary<string, IntPtr> _databases = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
         private readonly byte[] _keyBytes;
         private bool _disposed;

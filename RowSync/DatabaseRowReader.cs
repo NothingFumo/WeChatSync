@@ -51,10 +51,9 @@ namespace WeChatSync.RowSync
     /// <summary>
     /// 通过微信同源 SQLCipher（sqlcipher.dll）按表 rowid 增量读取新增行。
     /// 裸 SQL：WHERE rowid &gt; 游标 + ORDER BY + LIMIT 完整生效。
-    /// native 访问串行化（SqlcipherConnection.NativeLock 整段持锁）；
-    /// WITHOUT ROWID 表无稳定游标，跳过。
+    /// 连接由调用方长连接持有（避免每批 KDF 重派生）；WITHOUT ROWID 表无稳定游标，跳过。
     /// </summary>
-    public sealed class SqlcipherRowReader
+    internal sealed class SqlcipherRowReader
     {
         private const string RowIdAlias = "wcdb_rowid";
         private readonly Func<string, string> _keyProvider;
@@ -69,15 +68,17 @@ namespace WeChatSync.RowSync
             DatabaseSyncItem item,
             DatabaseRowCursorStore cursorStore,
             int maxRows,
+            SqlcipherConnection connection,
             CancellationToken cancellationToken)
         {
-            return Task.Run(() => ReadRows(item, cursorStore, maxRows, cancellationToken), cancellationToken);
+            return Task.Run(() => ReadRows(item, cursorStore, maxRows, connection, cancellationToken), cancellationToken);
         }
 
         private DatabaseRowReadResult ReadRows(
             DatabaseSyncItem item,
             DatabaseRowCursorStore cursorStore,
             int maxRows,
+            SqlcipherConnection connection,
             CancellationToken cancellationToken)
         {
             if (item == null) return DatabaseRowReadResult.Fail("数据库同步项为空");
@@ -99,30 +100,19 @@ namespace WeChatSync.RowSync
             var limit = maxRows > 0 ? maxRows : 1000;
             cancellationToken.ThrowIfCancellationRequested();
 
-            lock (SqlcipherConnection.NativeLock)
+            try
             {
-                // account open 依赖 session.db；打开后按路径查询其他业务库
-                var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
-                if (string.IsNullOrWhiteSpace(sessionDbPath))
-                {
-                    return DatabaseRowReadResult.Fail("未在 db_storage 下找到 session.db");
-                }
-
-                try
-                {
-                    using (var connection = SqlcipherConnection.Open(sessionDbPath, key))
-                    {
-                        return ReadRowsFromOpenHandle(connection, item, cursorStore, limit, cancellationToken);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    return DatabaseRowReadResult.Fail(ex.Message);
-                }
+                // 连接由调用方（DatabaseSyncService）长连接持有并复用；
+                // 业务库按路径懒打开（同一密钥），避免每批 KDF 重派生
+                return ReadRowsFromOpenHandle(connection, item, cursorStore, limit, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return DatabaseRowReadResult.Fail(ex.Message);
             }
         }
 
@@ -235,34 +225,6 @@ namespace WeChatSync.RowSync
                 .ToList();
 
             return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows, schemaSqls);
-        }
-
-        private static string FindSessionDb(string dbStoragePath)
-        {
-            if (string.IsNullOrWhiteSpace(dbStoragePath) || !Directory.Exists(dbStoragePath)) return null;
-            return FindSessionDb(dbStoragePath, 0);
-        }
-
-        private static string FindSessionDb(string directory, int depth)
-        {
-            if (depth > 5) return null;
-
-            try
-            {
-                foreach (var file in Directory.GetFiles(directory, "session.db", SearchOption.TopDirectoryOnly))
-                {
-                    return file;
-                }
-                foreach (var childDirectory in Directory.GetDirectories(directory))
-                {
-                    var found = FindSessionDb(childDirectory, depth + 1);
-                    if (!string.IsNullOrWhiteSpace(found)) return found;
-                }
-            }
-            catch
-            {
-            }
-            return null;
         }
 
         private static object GetValue(IDictionary<string, object> row, string key)

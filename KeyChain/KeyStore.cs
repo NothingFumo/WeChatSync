@@ -48,20 +48,6 @@ namespace WeChatSync.KeyChain
             }
         }
 
-        /// <summary>外部密钥源注入（测试/扩展密钥提供方），立即落盘。</summary>
-        public void Seed(WeChatKeyResult key)
-        {
-            if (key == null || string.IsNullOrWhiteSpace(key.WxId) || string.IsNullOrWhiteSpace(key.DbKey))
-            {
-                return;
-            }
-            lock (_syncRoot)
-            {
-                _byWxid[key.WxId] = key;
-            }
-            SaveToDisk(key);
-        }
-
         public IReadOnlyList<WeChatKeyResult> Snapshot()
         {
             lock (_syncRoot)
@@ -72,6 +58,7 @@ namespace WeChatSync.KeyChain
 
         private async Task RefreshLoop(CancellationToken token)
         {
+            var consecutiveFailures = 0;
             while (!token.IsCancellationRequested)
             {
                 try

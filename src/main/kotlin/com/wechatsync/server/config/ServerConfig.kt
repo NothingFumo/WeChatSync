@@ -1,0 +1,84 @@
+package com.wechatsync.server.config
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.SecureRandom
+import java.util.Properties
+import kotlin.io.path.createDirectories
+import kotlin.io.path.exists
+import kotlin.io.path.writeText
+
+/**
+ * 服务器配置。
+ *
+ * 来源优先级:环境变量 > data/server.properties 持久化值 > 自动生成。
+ * - WECHATSYNC_PORT / WECHATSYNC_HOST:监听地址(默认 0.0.0.0:5032,局域网可访问)
+ * - WECHATSYNC_DATA_DIR:数据根目录(默认 ./data)
+ * - WECHATSYNC_SERVER_TOKEN:同步 API Bearer token;未设置时自动生成并持久化
+ */
+data class ServerConfig(
+    val port: Int,
+    val host: String,
+    val dataDir: Path,
+    val syncToken: String,
+) {
+    val propertiesFile: Path = dataDir.resolve("server.properties")
+
+    /** 一次性初始化 token:未设置管理密码时存在,网页端凭它设置密码后消费删除 */
+    val setupToken: String? get() = props().getProperty("setupToken")
+
+    val adminPasswordHash: String? get() = props().getProperty("adminPasswordHash")
+    val adminSalt: String? get() = props().getProperty("adminSalt")
+
+    private val propsCache = mutableMapOf<Path, Properties>()
+
+    fun props(): Properties = propsCache.getOrPut(propertiesFile) {
+        Properties().apply {
+            if (propertiesFile.exists()) Files.newInputStream(propertiesFile).use { load(it) }
+        }
+    }
+
+    fun saveProp(key: String, value: String?) {
+        val p = props()
+        if (value == null) p.remove(key) else p.setProperty(key, value)
+        persist()
+    }
+
+    fun persist() {
+        val p = props()
+        Files.newOutputStream(propertiesFile).use { p.store(it, "WeChatSyncServer 私有配置;勿提交到版本库") }
+    }
+
+    companion object {
+        private val random = SecureRandom()
+
+        fun load(env: Map<String, String> = System.getenv()): ServerConfig {
+            val port = env["WECHATSYNC_PORT"]?.toIntOrNull() ?: 5032
+            val host = env["WECHATSYNC_HOST"]?.takeIf { it.isNotBlank() } ?: "0.0.0.0"
+            val dataDir = Path.of(env["WECHATSYNC_DATA_DIR"]?.takeIf { it.isNotBlank() } ?: "data")
+                .toAbsolutePath()
+            dataDir.createDirectories()
+
+            val cfg = ServerConfig(port = port, host = host, dataDir = dataDir, syncToken = "")
+            val props = cfg.props()
+
+            val token = env["WECHATSYNC_SERVER_TOKEN"]?.takeIf { it.isNotBlank() }
+                ?: props.getProperty("syncToken")
+                ?: generateToken(48).also { props.setProperty("syncToken", it) }
+
+            // 首次启动且未设置管理密码:生成一次性 setup token
+            if (props.getProperty("adminPasswordHash") == null && props.getProperty("setupToken") == null) {
+                props.setProperty("setupToken", generateToken(32))
+            }
+            cfg.persist()
+
+            return cfg.copy(syncToken = token)
+        }
+
+        fun generateToken(bytes: Int): String {
+            val buf = ByteArray(bytes)
+            random.nextBytes(buf)
+            return buf.joinToString("") { "%02x".format(it) }
+        }
+    }
+}

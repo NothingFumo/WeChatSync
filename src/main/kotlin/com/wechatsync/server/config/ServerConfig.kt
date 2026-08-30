@@ -88,18 +88,38 @@ data class ServerConfig(
     }
 }
 
-/** 数据目录收紧为仅当前用户可访问(Windows ACL;其他平台忽略) */
+/** 数据目录收紧为仅当前用户可访问(Windows ACL;其他平台忽略)。保留 SYSTEM 与 Administrators,避免换账户运行被拒。 */
 private fun restrictDirectoryAccess(dir: Path) {
+    val log = org.slf4j.LoggerFactory.getLogger("ServerConfig")
     runCatching {
         val view = Files.getFileAttributeView(dir, java.nio.file.attribute.AclFileAttributeView::class.java)
+            ?: return runCatching { log.warn("ACL 加固跳过:当前平台不支持 AclFileAttributeView") }.let { return }
         val owner = view.owner
-        val entries = listOf(
-            java.nio.file.attribute.AclEntry.newBuilder()
+        val system = runCatching {
+            java.nio.file.attribute.UserPrincipalLookupService::class.java
+                .getMethod("lookupPrincipalByName", String::class.java)
+                .invoke(view, "SYSTEM") as java.nio.file.attribute.UserPrincipal
+        }.getOrNull()
+        val admins = runCatching {
+            java.nio.file.attribute.UserPrincipalLookupService::class.java
+                .getMethod("lookupPrincipalByName", String::class.java)
+                .invoke(view, "BUILTIN\\Administrators") as java.nio.file.attribute.UserPrincipal
+        }.getOrNull()
+        val allPerms = java.nio.file.attribute.AclEntryPermission.values().toSet()
+        val entries = buildList {
+            add(java.nio.file.attribute.AclEntry.newBuilder()
                 .setType(java.nio.file.attribute.AclEntryType.ALLOW)
-                .setPrincipal(owner)
-                .setPermissions(java.nio.file.attribute.AclEntryPermission.values().toSet())
-                .build()
-        )
+                .setPrincipal(owner).setPermissions(allPerms).build())
+            system?.let { add(java.nio.file.attribute.AclEntry.newBuilder()
+                .setType(java.nio.file.attribute.AclEntryType.ALLOW)
+                .setPrincipal(it).setPermissions(allPerms).build()) }
+            admins?.let { add(java.nio.file.attribute.AclEntry.newBuilder()
+                .setType(java.nio.file.attribute.AclEntryType.ALLOW)
+                .setPrincipal(it).setPermissions(allPerms).build()) }
+        }
         view.acl = entries
+        log.info("数据目录 ACL 已收紧(owner + SYSTEM + Administrators): {}", dir)
+    }.onFailure { e ->
+        log.warn("ACL 加固失败(继续运行): {}", e.message)
     }
 }

@@ -30,7 +30,7 @@ class ReplicaDatabase private constructor(
 
     private fun connect(): Connection {
         dbPath.parent?.toFile()?.mkdirs()
-        return DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}?busy_timeout=30000")
+        return DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}?busy_timeout=30000&journal_mode=WAL")
     }
 
     /**
@@ -111,7 +111,6 @@ class ReplicaDatabase private constructor(
     private fun ensureMetaTable(conn: Connection) {
         conn.createStatement().use {
             it.execute("CREATE TABLE IF NOT EXISTS _sync_meta (key TEXT PRIMARY KEY, value TEXT)")
-            runCatching { it.execute("PRAGMA journal_mode=WAL") }
         }
     }
 

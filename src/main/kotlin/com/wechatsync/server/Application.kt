@@ -73,8 +73,9 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         }
     }
 
-    // 登录失败限速:每 IP 连续 5 次失败锁定 5 分钟(内存态)
+    // 登录失败限速:每 IP 连续 5 次失败锁定 5 分钟(内存态,带过期回收)
     val loginAttempts = java.util.concurrent.ConcurrentHashMap<String, LoginAttempt>()
+    val passwordHashSlots = java.util.concurrent.Semaphore(4)
 
     routing {
         get("/api/health") {
@@ -84,13 +85,28 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         // ---- 网页端认证 ----
         post("/api/web/login") {
             val ip = call.request.local.remoteHost
-            val attempt = loginAttempts.getOrPut(ip) { LoginAttempt(0, 0L) }
+            // 顺带回收超过 10 分钟无活动的限速条目(防 IP 轮换无限增长)
+            if (loginAttempts.size > 1024) {
+                val cutoff = System.currentTimeMillis() - 10 * 60_000L
+                loginAttempts.entries.removeIf { it.value.lastAccess < cutoff }
+            }
+            val attempt = loginAttempts.getOrPut(ip) { LoginAttempt(0, 0L, System.currentTimeMillis()) }
             if (attempt.lockedUntil > System.currentTimeMillis()) {
                 call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("尝试过于频繁,请稍后再试"))
                 return@post
             }
             val body = runCatching { call.receive<LoginRequest>() }.getOrNull()
-            if (body == null || !auth.verifyPassword(body.password)) {
+            // PBKDF2 600k 哈希为 CPU 密集操作:全局并发配额(4),防分布式来源饱和
+            if (!passwordHashSlots.tryAcquire()) {
+                call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("服务繁忙,请稍后再试"))
+                return@post
+            }
+            val verified = try {
+                body != null && auth.verifyPassword(body.password)
+            } finally {
+                passwordHashSlots.release()
+            }
+            if (!verified) {
                 attempt.count++
                 if (attempt.count >= 5) {
                     attempt.lockedUntil = System.currentTimeMillis() + 5 * 60_000L
@@ -125,7 +141,11 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         route("/api/sync") {
             intercept(ApplicationCallPipeline.Call) {
                 val token = context.request.headers["Authorization"]?.removePrefix("Bearer ")?.trim()
-                if (token != config.syncToken) {
+                val tokenOk = token != null && java.security.MessageDigest.isEqual(
+                    token.toByteArray(Charsets.UTF_8),
+                    config.syncToken.toByteArray(Charsets.UTF_8),
+                )
+                if (!tokenOk) {
                     context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未授权"))
                     finish()
                 }
@@ -163,4 +183,4 @@ data class LoginResponse(val token: String)
 data class OkResponse(val ok: Boolean)
 
 /** 登录失败计数与锁定(按 IP,内存态) */
-data class LoginAttempt(var count: Int, var lockedUntil: Long)
+data class LoginAttempt(var count: Int, var lockedUntil: Long, var lastAccess: Long)

@@ -14,6 +14,8 @@ namespace WeChatSync
         private HttpUploadClient _uploadClient;
         private SyncCheckpointStore _checkpoint;
         private UploadQueue _queue;
+        private BatchUploadQueue _batchQueue;
+        private AdaptiveThrottle _throttle;
         private FileMirrorService _mirror;
         private KeySyncService _keySync;
         private DatabaseRowCursorStore _rowCursorStore;
@@ -29,8 +31,12 @@ namespace WeChatSync
         {
             _uploadClient = new HttpUploadClient(_config.ServerBaseUrl, _config.UploadTimeout, _config.ServerAuthToken, fileTimeout: _config.UploadFileTimeout);
             _checkpoint = new SyncCheckpointStore(_config.CheckpointPath);
+            _throttle = new AdaptiveThrottle(_config.ThrottleMinDelay, _config.ThrottleMaxDelay);
             _queue = new UploadQueue(_uploadClient, _checkpoint, _config.UploadConcurrency, _config.RetryDelay);
             _queue.Start();
+            // 小文件批包通道(大量小文件场景:请求数降三个数量级)
+            _batchQueue = new BatchUploadQueue(_uploadClient, _checkpoint, _config, _throttle);
+            _batchQueue.Start();
 
             _keyStore = new KeyStore(_config);
             _keyStore.Start();
@@ -38,7 +44,7 @@ namespace WeChatSync
             _keySync = new KeySyncService(_config, _keyStore, _queue);
             _keySync.Start();
 
-            _mirror = new FileMirrorService(_config, _checkpoint, _queue);
+            _mirror = new FileMirrorService(_config, _checkpoint, _queue, _batchQueue, _throttle);
 
             _rowCursorStore = new DatabaseRowCursorStore(_config.DatabaseRowCursorPath);
             _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _rowCursorStore);
@@ -66,6 +72,11 @@ namespace WeChatSync
                 _mirror.DatabaseFileChanged -= _databaseSync.OnDatabaseFileChanged;
                 _mirror.Dispose();
                 _mirror = null;
+            }
+            if (_batchQueue != null)
+            {
+                _batchQueue.Dispose();
+                _batchQueue = null;
             }
             if (_databaseSync != null)
             {

@@ -67,6 +67,22 @@ namespace WeChatSync
             return items;
         }
 
+        /// <summary>上传通道分类:小文件批包 / 中等单体 / 大文件分片。</summary>
+        public enum UploadClass
+        {
+            Batch,
+            Single,
+            Chunked
+        }
+
+        /// <summary>按文件大小选择上传通道。</summary>
+        public static UploadClass ClassifyUpload(long size, long smallThreshold, long chunkThreshold)
+        {
+            if (smallThreshold > 0 && size < smallThreshold) return UploadClass.Batch;
+            if (chunkThreshold > 0 && size > chunkThreshold) return UploadClass.Chunked;
+            return UploadClass.Single;
+        }
+
         /// <summary>file | media | key 内容类型推断。</summary>
         public static string InferContentKind(string relativePath)
         {

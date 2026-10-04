@@ -8,14 +8,40 @@ namespace WeChatSync
 {
     /// <summary>
     /// 全量原样镜像服务：账号发现 → FileSystemWatcher 实时事件 + 周期全扫 →
-    /// 上传队列。数据库文件（db_storage）也纳入镜像；同时以事件形式
-    /// 通知行级同步服务（DatabaseFileChanged）。
+    /// 上传通道分流（小文件批包 / 中等单体 / 大文件分片）。
+    /// 数据库文件（db_storage）不进镜像（行级单通道，见 ADR-0002），
+    /// 仅以事件形式通知行级同步服务（DatabaseFileChanged）。
     /// </summary>
     public sealed class FileMirrorService : IDisposable
     {
+        /// <summary>按大小分流:小文件批包、中等单体、大文件分片(单体通道内部再分流)。</summary>
+        private void EnqueueBySize(UploadItem item)
+        {
+            try
+            {
+                var info = new FileInfo(item.SourcePath);
+                if (!info.Exists) return;
+                var cls = FileSyncPlanner.ClassifyUpload(info.Length, _config.SmallFileThreshold, 10L * 1024 * 1024);
+                if (cls == FileSyncPlanner.UploadClass.Batch && _batchQueue != null)
+                {
+                    _batchQueue.Enqueue(item);
+                }
+                else
+                {
+                    _queue.Enqueue(item); // 单体通道内部对 >ChunkThreshold 再走分片
+                }
+            }
+            catch
+            {
+                // 忽略:单文件分流失败不中断扫描
+            }
+        }
+
         private readonly SyncConfig _config;
         private readonly SyncCheckpointStore _checkpoint;
         private readonly UploadQueue _queue;
+        private readonly BatchUploadQueue _batchQueue;
+        private readonly AdaptiveThrottle _throttle;
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private Task _scanLoop;
@@ -24,11 +50,14 @@ namespace WeChatSync
         /// <summary>db_storage 文件变更（accountId, 数据库相对路径, 主库绝对路径）。</summary>
         public event Action<string, string, string> DatabaseFileChanged;
 
-        public FileMirrorService(SyncConfig config, SyncCheckpointStore checkpoint, UploadQueue queue)
+        public FileMirrorService(SyncConfig config, SyncCheckpointStore checkpoint, UploadQueue queue,
+            BatchUploadQueue batchQueue = null, AdaptiveThrottle throttle = null)
         {
             _config = config;
             _checkpoint = checkpoint;
             _queue = queue;
+            _batchQueue = batchQueue;
+            _throttle = throttle;
         }
 
         public void Start()
@@ -48,6 +77,19 @@ namespace WeChatSync
                 catch (Exception ex)
                 {
 
+                }
+
+                // 自适应节流:微信活跃/系统繁忙时让位(带抖动,避免固定节奏)
+                if (_throttle != null)
+                {
+                    try
+                    {
+                        _throttle.Pace(token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
                 }
 
                 try
@@ -90,7 +132,7 @@ namespace WeChatSync
                 var items = FileSyncPlanner.PlanAccountFiles(account, _checkpoint);
                 foreach (var item in items)
                 {
-                    _queue.Enqueue(item);
+                    EnqueueBySize(item);
                     planned++;
                 }
 
@@ -226,7 +268,7 @@ namespace WeChatSync
                     RelativePath = relativePath,
                     ContentKind = FileSyncPlanner.InferContentKind(relativePath)
                 };
-                _queue.Enqueue(item);
+                EnqueueBySize(item);
             }
             catch (Exception ex)
             {

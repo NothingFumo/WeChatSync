@@ -23,19 +23,33 @@ namespace WeChatSync
         Task<bool> UploadDatabaseChangesAsync(DatabaseSyncItem item, CancellationToken cancellationToken);
     }
 
+    /// <summary>小文件批包上传客户端抽象。</summary>
+    public interface IBatchUploadClient
+    {
+        /// <summary>上传 tar 批包；itemCount 仅用于服务端日志与校验辅助。</summary>
+        Task<bool> UploadBatchAsync(string accountId, string tarPath, string sha256, int itemCount, CancellationToken cancellationToken);
+    }
+
     /// <summary>
     /// 服务器契约客户端：
     /// POST /api/sync/files（octet-stream + X-* 头，sha256 供服务端校验落盘）
     /// POST /api/sync/database-changes（JSON 载荷，batchId/highWatermark 幂等）
     /// 可选 Bearer。数据库文件与密钥文件均走 files 端点原样上传。
     /// </summary>
-    public sealed class HttpUploadClient : IUploadClient, IDatabaseSyncClient, IDisposable
+    public sealed class HttpUploadClient : IUploadClient, IDatabaseSyncClient, IBatchUploadClient, IDisposable
     {
         private readonly HttpClient _httpClient;
         private readonly Uri _uploadUri;
+        private readonly Uri _batchUri;
         private readonly Uri _databaseChangesUri;
         private readonly string _serverAuthToken;
         private readonly TimeSpan _fileTimeout;
+
+        /// <summary>大文件分片阈值(超过则按 X-Upload-Id 分片,断点续传)。</summary>
+        public long ChunkThreshold { get; set; }
+
+        /// <summary>分片大小。</summary>
+        public int ChunkSize { get; set; }
         private readonly TimeSpan _rowTimeout;
 
         private static TimeSpan MaxTimeout(TimeSpan a, TimeSpan? b)
@@ -62,8 +76,11 @@ namespace WeChatSync
             _httpClient.Timeout = MaxTimeout(timeout, fileTimeout);
             _fileTimeout = fileTimeout ?? timeout;
             _rowTimeout = timeout;
+            ChunkThreshold = 10 * 1024 * 1024;   // >10MB 走分片
+            ChunkSize = 8 * 1024 * 1024;         // 8MB/片
             var baseUrl = serverBaseUrl.TrimEnd('/');
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
+            _batchUri = new Uri(baseUrl + "/api/sync/files-batch");
             _databaseChangesUri = new Uri(baseUrl + "/api/sync/database-changes");
             _serverAuthToken = string.IsNullOrWhiteSpace(serverAuthToken) ? string.Empty : serverAuthToken.Trim();
         }
@@ -82,7 +99,92 @@ namespace WeChatSync
             item.UploadedLastWriteUtc = file.LastWriteTimeUtc;
 
             var sha256 = ComputeSha256(item.SourcePath);
+            if (ChunkThreshold > 0 && file.Length > ChunkThreshold)
+            {
+                return await UploadChunkedAsync(item, file, sha256, cancellationToken).ConfigureAwait(false);
+            }
             return await UploadWholeAsync(item, file, sha256, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 大文件分片上传：按 X-Upload-Id/X-Chunk-Index/X-Chunk-Total 逐片上传，
+        /// 服务端落片并在末片组装校验；断点续传由服务端幂等（重复片覆盖写）保证。
+        /// </summary>
+        private async Task<bool> UploadChunkedAsync(UploadItem item, FileInfo file, string sha256, CancellationToken cancellationToken)
+        {
+            var size = (int)Math.Max(1, ChunkSize);
+            var total = (int)((file.Length + size - 1) / size);
+            var uploadId = sha256.Substring(0, 32) + "-" + file.Length.ToString(CultureInfo.InvariantCulture);
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                timeoutCts.CancelAfter(_fileTimeout);
+                for (var index = 0; index < total; index++)
+                {
+                    var offset = (long)index * size;
+                    var length = (int)Math.Min(size, file.Length - offset);
+                    var buffer = new byte[length];
+                    using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        stream.Seek(offset, SeekOrigin.Begin);
+                        var read = 0;
+                        while (read < length)
+                        {
+                            var n = stream.Read(buffer, read, length - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        if (read < length) return false; // 文件被截断
+                    }
+
+                    using (var content = new ByteArrayContent(buffer, 0, length))
+                    {
+                        content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                        AddCommonHeaders(content, item, file, sha256);
+                        content.Headers.Add("X-Upload-Id", uploadId);
+                        content.Headers.Add("X-Chunk-Index", index.ToString(CultureInfo.InvariantCulture));
+                        content.Headers.Add("X-Chunk-Total", total.ToString(CultureInfo.InvariantCulture));
+
+                        using (var request = new HttpRequestMessage(HttpMethod.Post, _uploadUri))
+                        {
+                            request.Content = content;
+                            ApplyAuthHeader(request);
+                            using (var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false))
+                            {
+                                if (!response.IsSuccessStatusCode) return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        /// <summary>上传 tar 批包（大量小文件合并，服务端解包落盘）。</summary>
+        public async Task<bool> UploadBatchAsync(string accountId, string tarPath, string sha256, int itemCount, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(tarPath) || !File.Exists(tarPath)) return false;
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                timeoutCts.CancelAfter(_fileTimeout);
+                using (var stream = new FileStream(tarPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var content = new StreamContent(stream))
+                {
+                    content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                    content.Headers.Add("X-Account", accountId ?? string.Empty);
+                    content.Headers.Add("X-Sha256", sha256);
+                    content.Headers.Add("X-Item-Count", itemCount.ToString(CultureInfo.InvariantCulture));
+
+                    using (var request = new HttpRequestMessage(HttpMethod.Post, _batchUri))
+                    {
+                        request.Content = content;
+                        ApplyAuthHeader(request);
+                        using (var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false))
+                        {
+                            return response.IsSuccessStatusCode;
+                        }
+                    }
+                }
+            }
         }
 
         private async Task<bool> UploadWholeAsync(UploadItem item, FileInfo file, string sha256, CancellationToken cancellationToken)
@@ -115,7 +217,7 @@ namespace WeChatSync
         {
             // header 名称与服务端 /api/sync/files 契约 v1 对齐；body 只承载原始文件内容
             content.Headers.Add("X-Account", item.AccountId ?? string.Empty);
-            content.Headers.Add("X-Path", (item.RelativePath ?? string.Empty).Replace('\\', '/'));
+            content.Headers.Add("X-Path", Uri.EscapeDataString((item.RelativePath ?? string.Empty).Replace('\\', '/')));
             content.Headers.Add("X-Content-Kind", item.ContentKind ?? "file");
             content.Headers.Add("X-Sha256", sha256);
             content.Headers.Add("X-Mtime", file.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));

@@ -28,7 +28,33 @@ namespace WeChatSync
             UploadConcurrency = 8;
             KeyRefreshInterval = TimeSpan.FromSeconds(60);
             ClientMachineId = Environment.MachineName;
+            // 批包(大量小文件)与大文件阈值:84% 文件 <100KB,打包上传把请求数降三个数量级
+            SmallFileThreshold = 1L * 1024 * 1024;    // <1MB 进批包
+            BatchMaxBytes = 64L * 1024 * 1024;        // 单包上限 64MB
+            BatchMaxFiles = 2000;                     // 单包文件数上限
+            BatchMaxDelay = TimeSpan.FromSeconds(5);  // 空闲 5s 即出包
+            // 自适应节流区间(静默让位前台):负载高用 MaxDelay,空闲用 MinDelay
+            ThrottleMinDelay = TimeSpan.FromMilliseconds(20);
+            ThrottleMaxDelay = TimeSpan.FromSeconds(3);
         }
+
+        /// <summary>小于该大小进批包(tar)上传。</summary>
+        public long SmallFileThreshold { get; set; }
+
+        /// <summary>单包字节上限。</summary>
+        public long BatchMaxBytes { get; set; }
+
+        /// <summary>单包文件数上限。</summary>
+        public int BatchMaxFiles { get; set; }
+
+        /// <summary>空闲多久即出包(避免小包悬挂)。</summary>
+        public TimeSpan BatchMaxDelay { get; set; }
+
+        /// <summary>节流下限(空闲时最小间隔)。</summary>
+        public TimeSpan ThrottleMinDelay { get; set; }
+
+        /// <summary>节流上限(繁忙时最大间隔)。</summary>
+        public TimeSpan ThrottleMaxDelay { get; set; }
 
         /// <summary>xwechat_files 根目录；不存在时由账号发现兜底全盘搜索。</summary>
         public string RootSearchPath { get; set; }

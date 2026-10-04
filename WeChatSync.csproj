@@ -56,6 +56,9 @@
 
   <ItemGroup>
     <Compile Include="AccountDiscovery.cs" />
+    <Compile Include="BatchUploadQueue.cs" />
+    <Compile Include="TarPackWriter.cs" />
+    <Compile Include="AdaptiveThrottle.cs" />
     <Compile Include="AppServices.cs" />
     <Compile Include="FileMirrorService.cs" />
     <Compile Include="FileSyncPlanner.cs" />

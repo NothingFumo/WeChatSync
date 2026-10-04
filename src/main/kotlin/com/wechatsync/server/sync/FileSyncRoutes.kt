@@ -79,7 +79,11 @@ fun Route.fileSyncRoutes(
 
     post("/files") {
         val account = call.request.header("X-Account")?.trim().orEmpty()
-        val relPath = call.request.header("X-Path")?.trim().orEmpty()
+        // 客户端对 X-Path 做 URL 编码(中文文件名安全);解码失败时按原值处理
+        val rawPath = call.request.header("X-Path")?.trim().orEmpty()
+        val relPath = runCatching {
+            java.net.URLDecoder.decode(rawPath, Charsets.UTF_8.name())
+        }.getOrDefault(rawPath)
         if (account.isEmpty() || relPath.isEmpty()) {
             call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 X-Account 或 X-Path"))
             return@post

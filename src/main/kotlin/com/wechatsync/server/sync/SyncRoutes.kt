@@ -17,6 +17,7 @@ fun Route.syncRoutes(
     layout: StorageLayout,
 ) {
     fileSyncRoutes(config, layout)
+    batchSyncRoutes(config, layout)
     databaseSyncRoutes(config, layout)
     keySyncRoutes(config, layout)
 }

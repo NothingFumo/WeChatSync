@@ -84,7 +84,7 @@ namespace WeChatSync.KeyChain
                 });
 
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }

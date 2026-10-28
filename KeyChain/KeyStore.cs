@@ -111,7 +111,7 @@ namespace WeChatSync.KeyChain
                         consecutiveFailures++;
                     }
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
                     consecutiveFailures++;
                 }
@@ -216,7 +216,7 @@ namespace WeChatSync.KeyChain
                     DataProtectionScope.CurrentUser);
                 File.WriteAllText(SecretPath(result.WxId), Convert.ToBase64String(encrypted));
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }
@@ -263,7 +263,7 @@ namespace WeChatSync.KeyChain
                     }
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }

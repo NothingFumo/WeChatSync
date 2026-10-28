@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -159,14 +160,31 @@ namespace WeChatSync.KeyChain
         /// </summary>
         public static WeChatKeyResult Extract()
         {
-            uint pid;
-            IntPtr moduleBase;
-            uint moduleSize;
-            string dllPath;
-            if (!FindWeixinProcess(out pid, out moduleBase, out moduleSize, out dllPath))
+            var all = ExtractAll();
+            return all.Count > 0 ? all[0] : null;
+        }
+
+        /// <summary>枚举全部微信进程并逐个提取（多开多账号）。</summary>
+        public static List<WeChatKeyResult> ExtractAll()
+        {
+            var results = new List<WeChatKeyResult>();
+            foreach (var process in FindWeixinProcesses())
             {
-                return null;
+                var key = ExtractFromProcess(process);
+                if (key != null && !string.IsNullOrWhiteSpace(key.WxId))
+                {
+                    results.Add(key);
+                }
             }
+            return results;
+        }
+
+        private static WeChatKeyResult ExtractFromProcess(WeixinProcessInfo process)
+        {
+            var pid = process.Pid;
+            var moduleBase = process.ModuleBase;
+            var moduleSize = process.ModuleSize;
+            var dllPath = process.DllPath;
 
             var processHandle = OpenProcess(ProcessQueryInformation | ProcessVmRead, false, pid);
             if (processHandle == IntPtr.Zero)
@@ -293,17 +311,22 @@ namespace WeChatSync.KeyChain
             return null;
         }
 
-        private static bool FindWeixinProcess(out uint pid, out IntPtr moduleBase, out uint moduleSize, out string dllPath)
+        private sealed class WeixinProcessInfo
         {
-            pid = 0;
-            moduleBase = IntPtr.Zero;
-            moduleSize = 0;
-            dllPath = null;
+            public uint Pid;
+            public IntPtr ModuleBase;
+            public uint ModuleSize;
+            public string DllPath;
+        }
 
+        /// <summary>枚举全部 Weixin.exe 进程（多开时每个登录账号一个进程）。</summary>
+        private static List<WeixinProcessInfo> FindWeixinProcesses()
+        {
+            var results = new List<WeixinProcessInfo>();
             var snapshot = CreateToolhelp32Snapshot(Th32csSnapprocess, 0);
             if (snapshot == IntPtr.Zero)
             {
-                return false;
+                return results;
             }
 
             try
@@ -332,11 +355,14 @@ namespace WeChatSync.KeyChain
                                 continue;
                             }
 
-                            pid = processEntry.Th32ProcessId;
-                            moduleBase = moduleEntry.ModBaseAddr;
-                            moduleSize = moduleEntry.ModBaseSize;
-                            dllPath = moduleEntry.SzExePath;
-                            return true;
+                            results.Add(new WeixinProcessInfo
+                            {
+                                Pid = processEntry.Th32ProcessId,
+                                ModuleBase = moduleEntry.ModBaseAddr,
+                                ModuleSize = moduleEntry.ModBaseSize,
+                                DllPath = moduleEntry.SzExePath
+                            });
+                            break;
                         }
                     }
                     finally
@@ -344,13 +370,12 @@ namespace WeChatSync.KeyChain
                         CloseHandle(moduleSnapshot);
                     }
                 }
-
-                return false;
             }
             finally
             {
                 CloseHandle(snapshot);
             }
+            return results;
         }
 
         /// <summary>

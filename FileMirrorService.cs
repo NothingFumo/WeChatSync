@@ -81,7 +81,7 @@ namespace WeChatSync
                 {
                     ScanOnce();
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
 
                 }
@@ -236,7 +236,7 @@ namespace WeChatSync
                 _watchers.Add(watcher);
 
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }
@@ -280,7 +280,7 @@ namespace WeChatSync
                 };
                 EnqueueBySize(item);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }

@@ -40,7 +40,7 @@ namespace WeChatSync
                         services.Start();
                         Application.Run(); // 无窗口消息泵，保证常驻
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
 
                     }
@@ -103,7 +103,7 @@ namespace WeChatSync
                     }
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }

@@ -66,7 +66,7 @@ namespace WeChatSync.RowSync
                 {
                     DeployOnce();
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
                     // 部署失败静默，下轮重试
                 }
@@ -136,13 +136,13 @@ namespace WeChatSync.RowSync
                     }
                 }
             }
-            catch (SqlcipherException ex)
+            catch (SqlcipherException)
             {
                 // 打开/解密失败（密钥失效）→ 标记失效触发重新提取
                 _keyStore.InvalidateKey(key.WxId);
                 result.Failed++;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 result.Failed++;
             }

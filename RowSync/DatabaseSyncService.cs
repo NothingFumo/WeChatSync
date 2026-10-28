@@ -135,7 +135,7 @@ namespace WeChatSync.RowSync
                 {
                     break;
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
 
                     await DelayRetry(token).ConfigureAwait(false);

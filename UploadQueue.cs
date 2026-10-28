@@ -90,7 +90,7 @@ namespace WeChatSync
                             break;
                         }
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
                         // 网络/超时类异常：可重试
                     }

@@ -117,7 +117,7 @@ namespace WeChatSync.RowSync
                     File.Move(tempPath, _path);
                 }
             }
-            catch (Exception ex)
+            catch (Exception)
             {
 
             }

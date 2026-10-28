@@ -88,20 +88,23 @@ namespace WeChatSync.KeyChain
                         continue;
                     }
 
-                    var result = WeChatKeyExtractor.Extract();
-                    if (result != null && !string.IsNullOrWhiteSpace(result.WxId))
+                    var results = WeChatKeyExtractor.ExtractAll();
+                    if (results.Count > 0)
                     {
-                        lock (_syncRoot)
+                        foreach (var result in results)
                         {
-                            _byWxid[result.WxId] = result;
+                            lock (_syncRoot)
+                            {
+                                _byWxid[result.WxId] = result;
+                            }
+                            SaveToDisk(result);
+                            var handler = KeyRefreshed;
+                            if (handler != null)
+                            {
+                                handler(this, result);
+                            }
                         }
-                        SaveToDisk(result);
                         consecutiveFailures = 0;
-                        var handler = KeyRefreshed;
-                        if (handler != null)
-                        {
-                            handler(this, result);
-                        }
                     }
                     else
                     {

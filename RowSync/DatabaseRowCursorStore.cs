@@ -105,13 +105,17 @@ namespace WeChatSync.RowSync
                     builder.Append('\n');
                 }
 
+                // 原子替换：避免 Delete+Move 非原子窗口丢游标
                 var tempPath = _path + ".tmp";
                 File.WriteAllText(tempPath, builder.ToString());
                 if (File.Exists(_path))
                 {
-                    File.Delete(_path);
+                    File.Replace(tempPath, _path, null);
                 }
-                File.Move(tempPath, _path);
+                else
+                {
+                    File.Move(tempPath, _path);
+                }
             }
             catch (Exception ex)
             {

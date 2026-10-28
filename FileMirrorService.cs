@@ -44,6 +44,7 @@ namespace WeChatSync
         private readonly AdaptiveThrottle _throttle;
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private readonly ManualResetEventSlim _fullScanRequested = new ManualResetEventSlim(false);
         private Task _scanLoop;
         private string _root;
 
@@ -64,6 +65,12 @@ namespace WeChatSync
         {
             _scanLoop = Task.Run(() => ScanLoop(_cancellation.Token));
 
+        }
+
+        /// <summary>请求立即全量扫描（watcher 错误/溢出兜底）。</summary>
+        private void RequestFullScan()
+        {
+            _fullScanRequested.Set();
         }
 
         private async Task ScanLoop(CancellationToken token)
@@ -94,7 +101,8 @@ namespace WeChatSync
 
                 try
                 {
-                    await Task.Delay(_config.FullScanInterval, token).ConfigureAwait(false);
+                    _fullScanRequested.Wait(_config.FullScanInterval, token);
+                    _fullScanRequested.Reset();
                 }
                 catch (OperationCanceledException)
                 {
@@ -222,6 +230,8 @@ namespace WeChatSync
                 watcher.Created += (s, e) => OnFileEvent(account, e.FullPath);
                 watcher.Changed += (s, e) => OnFileEvent(account, e.FullPath);
                 watcher.Renamed += (s, e) => OnFileEvent(account, e.FullPath);
+                // 缓冲溢出/目录失效：watcher 不再可靠 → 触发全量重扫兜底
+                watcher.Error += (s, e) => RequestFullScan();
                 watcher.EnableRaisingEvents = _config.EnableRealtimeWatch;
                 _watchers.Add(watcher);
 

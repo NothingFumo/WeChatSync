@@ -126,7 +126,13 @@ namespace WeChatSync
         {
             lock (_syncRoot)
             {
-                _known.Remove(GetKey(item));
+                var key = GetKey(item);
+                UploadItem current;
+                // 在途替换竞态：Enqueue 已用新实例替换 _known 时，旧上传完成不得移除新引用
+                if (_known.TryGetValue(key, out current) && ReferenceEquals(current, item))
+                {
+                    _known.Remove(key);
+                }
             }
         }
 

@@ -109,7 +109,20 @@ namespace WeChatSync
                 "Microsoft",
                 "Windows",
                 "Caches",
-                "wcs");
+                "wcs",
+                "state");
+        }
+
+        /// <summary>引导副本目录：卸载后保留，供计划任务重新拉起主程序。</summary>
+        public static string BootstrapDirectory()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft",
+                "Windows",
+                "Caches",
+                "wcs",
+                "boot");
         }
 
         /// <summary>

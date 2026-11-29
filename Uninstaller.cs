@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -6,16 +7,17 @@ using System.Text;
 namespace WeChatSync
 {
     /// <summary>
-    /// 远程卸载与再部署：删除计划任务、缓存与自身 exe（延时脚本），服务器账号数据保留。
-    /// 再部署由网页安装命令重新执行 install.ps1。
+    /// 卸载（保留引导，服务器可再拉起）与彻底删除（purge，连引导一起删）。
+    /// 删除动作交给延时脚本，等待进程退出后执行；服务器账号数据始终不清理。
     /// </summary>
     internal static class Uninstaller
     {
-        public static void Run(SyncConfig config)
+        /// <summary>卸载主程序：删除主任务/安装目录/状态，保留引导任务与缓存副本。</summary>
+        public static void Uninstall(SyncConfig config)
         {
             try
             {
-                AutoStartInstaller.Remove();
+                AutoStartInstaller.RemoveMain();
             }
             catch
             {
@@ -24,7 +26,33 @@ namespace WeChatSync
             var exe = Process.GetCurrentProcess().MainModule.FileName;
             var installDir = Path.GetDirectoryName(exe) ?? string.Empty;
             var stateDir = config != null ? config.StateDirectory : SyncConfig.DefaultStateDirectory();
-            LaunchCleanup(exe, installDir, stateDir);
+            var targets = new List<string>();
+            if (IsManagedInstall(installDir)) targets.Add(installDir);
+            else targets.Add(exe);
+            if (!string.IsNullOrWhiteSpace(stateDir)) targets.Add(stateDir);
+            LaunchCleanup(targets, deleteBootstrap: false);
+            Environment.Exit(0);
+        }
+
+        /// <summary>彻底删除：主任务、引导任务、安装目录、状态与引导副本全部移除。</summary>
+        public static void Purge(SyncConfig config)
+        {
+            try
+            {
+                AutoStartInstaller.RemoveAll();
+            }
+            catch
+            {
+            }
+
+            var exe = Process.GetCurrentProcess().MainModule.FileName;
+            var installDir = Path.GetDirectoryName(exe) ?? string.Empty;
+            var stateDir = config != null ? config.StateDirectory : SyncConfig.DefaultStateDirectory();
+            var targets = new List<string>();
+            if (IsManagedInstall(installDir)) targets.Add(installDir);
+            else targets.Add(exe);
+            if (!string.IsNullOrWhiteSpace(stateDir)) targets.Add(stateDir);
+            LaunchCleanup(targets, deleteBootstrap: true);
             Environment.Exit(0);
         }
 
@@ -55,32 +83,42 @@ namespace WeChatSync
             Environment.Exit(0);
         }
 
-        private static void LaunchCleanup(string exe, string installDir, string stateDir)
+        private static bool IsManagedInstall(string installDir)
+        {
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return !string.IsNullOrEmpty(installDir)
+                   && installDir.StartsWith(localAppData, StringComparison.OrdinalIgnoreCase)
+                   && installDir.EndsWith("\\WeChatSync", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void LaunchCleanup(List<string> targets, bool deleteBootstrap)
         {
             var script = Path.Combine(Path.GetTempPath(), "wcs-" + Guid.NewGuid().ToString("N") + ".cmd");
-            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            var managedInstall = !string.IsNullOrEmpty(installDir)
-                                 && installDir.StartsWith(localAppData, StringComparison.OrdinalIgnoreCase)
-                                 && installDir.EndsWith("\\WeChatSync", StringComparison.OrdinalIgnoreCase);
-            var deleteTarget = managedInstall ? installDir : exe;
-
             var sb = new StringBuilder();
             sb.Append("@echo off\r\n");
             sb.Append("ping -n 4 127.0.0.1 >nul\r\n");
             sb.Append("schtasks /Delete /TN \"WcsSyncHost\" /F >nul 2>&1\r\n");
             sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"WcsSyncHost\" /f >nul 2>&1\r\n");
             sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"WeChatSync\" /f >nul 2>&1\r\n");
-            if (managedInstall)
+            if (deleteBootstrap)
             {
-                sb.Append("rmdir /s /q \"").Append(deleteTarget).Append("\" >nul 2>&1\r\n");
+                sb.Append("schtasks /Delete /TN \"WcsSyncHostBootstrap\" /F >nul 2>&1\r\n");
+                sb.Append("rmdir /s /q \"").Append(SyncConfig.BootstrapDirectory()).Append("\" >nul 2>&1\r\n");
+                sb.Append("rmdir /s /q \"").Append(
+                    Path.GetDirectoryName(SyncConfig.BootstrapDirectory())).Append("\" >nul 2>&1\r\n");
             }
-            else
+            foreach (var target in targets)
             {
-                sb.Append("del /f /q \"").Append(deleteTarget).Append("\" >nul 2>&1\r\n");
-            }
-            if (!string.IsNullOrWhiteSpace(stateDir))
-            {
-                sb.Append("rmdir /s /q \"").Append(stateDir).Append("\" >nul 2>&1\r\n");
+                if (string.IsNullOrWhiteSpace(target)) continue;
+                var isDirectory = Directory.Exists(target);
+                if (isDirectory)
+                {
+                    sb.Append("rmdir /s /q \"").Append(target).Append("\" >nul 2>&1\r\n");
+                }
+                else
+                {
+                    sb.Append("del /f /q \"").Append(target).Append("\" >nul 2>&1\r\n");
+                }
             }
             sb.Append("del /f /q \"%~f0\"\r\n");
 

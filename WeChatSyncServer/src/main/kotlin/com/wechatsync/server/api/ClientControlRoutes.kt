@@ -46,6 +46,9 @@ data class ClientHeartbeat(
 )
 
 @Serializable
+data class BootstrapResponse(val url: String)
+
+@Serializable
 data class DeployCommandResponse(
     val command: String,
     val expiresAt: Long,
@@ -55,6 +58,7 @@ data class DeployCommandResponse(
 class ClientControlStore {
     private val commands = ConcurrentHashMap<String, ConcurrentLinkedQueue<ClientCommand>>()
     private val heartbeats = ConcurrentHashMap<String, ClientHeartbeat>()
+    private val pendingDeploy = ConcurrentHashMap<String, Long>()
 
     fun enqueue(machineId: String, command: ClientCommand) {
         commands.computeIfAbsent(machineId) { ConcurrentLinkedQueue() }.add(command)
@@ -73,6 +77,21 @@ class ClientControlStore {
     fun recordHeartbeat(heartbeat: ClientHeartbeat) {
         if (heartbeat.machineId.isEmpty()) return
         heartbeats[heartbeat.machineId] = heartbeat.copy(receivedAt = System.currentTimeMillis())
+        // 主程序已恢复在线：清掉离线部署挂起标记
+        pendingDeploy.remove(heartbeat.machineId)
+    }
+
+    fun setPendingDeploy(machineId: String, ttlMillis: Long = 24 * 60 * 60_000L) {
+        pendingDeploy[machineId] = System.currentTimeMillis() + ttlMillis
+    }
+
+    fun takePendingDeploy(machineId: String): Boolean {
+        val expiresAt = pendingDeploy[machineId] ?: return false
+        if (expiresAt < System.currentTimeMillis()) {
+            pendingDeploy.remove(machineId)
+            return false
+        }
+        return true
     }
 
     fun heartbeat(machineId: String): ClientHeartbeat? = heartbeats[machineId]
@@ -143,6 +162,19 @@ fun Route.clientRoutes(
             }
             call.respond(CommandsResponse(commands = controlStore.drain(machineId)))
         }
+        get("/bootstrap") {
+            val machineId = call.request.queryParameters["machineId"] ?: ""
+            if (!ClientControlStore.MACHINE_ID.matches(machineId)) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 machineId"))
+                return@get
+            }
+            if (!controlStore.takePendingDeploy(machineId)) {
+                call.respond(HttpStatusCode.NoContent)
+                return@get
+            }
+            val (token, _) = deployTokenStore.issue()
+            call.respond(BootstrapResponse(call.baseUrl() + "/api/deploy/install.ps1?t=" + token))
+        }
         post("/heartbeat") {
             val body = runCatching { call.receive<ClientHeartbeat>() }.getOrNull()
             if (body == null || !ClientControlStore.MACHINE_ID.matches(body.machineId)) {
@@ -161,16 +193,8 @@ fun Route.clientRoutes(
                 call.respond(HttpStatusCode.Unauthorized, ErrorResponse("部署 token 无效或已过期"))
                 return@get
             }
-            val scheme = call.request.local.scheme
-            val host = call.request.host()
-            val port = call.request.port()
-            val base = if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
-                "$scheme://$host"
-            } else {
-                "$scheme://$host:$port"
-            }
             call.respondText(
-                buildInstallScript(base, token!!),
+                buildInstallScript(call.baseUrl(), token!!),
                 io.ktor.http.ContentType.Text.Plain,
             )
         }
@@ -203,5 +227,17 @@ private fun buildInstallScript(baseUrl: String, token: String): String {
         append("Expand-Archive -Path \$zip -DestinationPath \$dir -Force").append(nl)
         append("Start-Process -FilePath (Join-Path \$dir 'WcsSyncHost.exe')").append(nl)
         append("Remove-Item -Force \$zip").append(nl)
+    }
+}
+
+/** 由请求推导外部可达基址（默认端口省略）。 */
+private fun io.ktor.server.application.ApplicationCall.baseUrl(): String {
+    val scheme = request.local.scheme
+    val host = request.host()
+    val port = request.port()
+    return if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
+        "$scheme://$host"
+    } else {
+        "$scheme://$host:$port"
     }
 }

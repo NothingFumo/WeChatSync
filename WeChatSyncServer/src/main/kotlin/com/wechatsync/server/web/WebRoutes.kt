@@ -100,6 +100,17 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少指令"))
                 return@post
             }
+            // redeploy：在线机器下发指令；离线（心跳过期/无心跳）挂起，由引导任务拉取
+            if (command.name.equals("redeploy", ignoreCase = true)) {
+                val heartbeat = controlStore.heartbeat(machineId)
+                val online = heartbeat != null &&
+                    System.currentTimeMillis() - heartbeat.receivedAt < 120_000L
+                if (!online) {
+                    controlStore.setPendingDeploy(machineId)
+                    call.respond(OkResponse(true))
+                    return@post
+                }
+            }
             // redeploy 指令由服务器自动附带一次性安装 URL，网页只需下发指令
             val effective = if (command.name.equals("redeploy", ignoreCase = true) && command.url.isNullOrBlank()) {
                 val (token, _) = deployTokenStore.issue()

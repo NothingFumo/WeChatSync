@@ -1,7 +1,6 @@
 package com.wechatsync.server
 
-import com.wechatsync.server.api.ClientControlStore
-import com.wechatsync.server.api.DeployTokenStore
+import com.wechatsync.server.api.ClientControlModule
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.api.clientRoutes
 import com.wechatsync.server.db.ReplicaStore
@@ -59,8 +58,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val auth = AdminAuth(config)
     val layout = StorageLayout(config.dataDir)
     val replicaStore = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
-    val controlStore = ClientControlStore()
-    val deployTokenStore = DeployTokenStore()
+    val controlStore = ClientControlModule()
     java.nio.file.Files.createDirectories(layout.dataDir.resolve("deploy"))
     com.wechatsync.server.db.LegacyPlaintextCleaner.purge(layout)
 
@@ -162,8 +160,8 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
             }
             syncRoutes(auth, config, layout, replicaStore)
         }
-        clientRoutes(config.syncToken, controlStore, deployTokenStore, layout.dataDir.resolve("deploy"))
-        webRoutes(auth, config, layout, controlStore, deployTokenStore, replicaStore)
+        clientRoutes(config.syncToken, controlStore, layout.dataDir.resolve("deploy"))
+        webRoutes(auth, config, layout, controlStore, replicaStore)
 
         // ---- 网页前端(微信原生样式 SPA)----
         staticResources("/static", "static")

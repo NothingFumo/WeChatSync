@@ -106,7 +106,10 @@ namespace WeChatSync
                     Environment.Exit(0);
                     break;
                 case "uninstall":
-                    Uninstaller.Run(_config);
+                    Uninstaller.Uninstall(_config);
+                    break;
+                case "purge":
+                    Uninstaller.Purge(_config);
                     break;
                 case "redeploy":
                     Uninstaller.Redeploy(_config, command.url);

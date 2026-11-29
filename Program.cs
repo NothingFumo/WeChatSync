@@ -18,9 +18,19 @@ namespace WeChatSync
             // 静默：禁止 WER/系统错误弹窗（未处理异常不弹 UI）
             ProcessHardening.SuppressErrorDialogs();
 
+            if (args != null && args.Any(a => string.Equals(a, "--bootstrap", StringComparison.OrdinalIgnoreCase)))
+            {
+                BootstrapMode.Run();
+                return;
+            }
             if (args != null && args.Any(a => string.Equals(a, "--uninstall", StringComparison.OrdinalIgnoreCase)))
             {
-                Uninstaller.Run(null);
+                Uninstaller.Uninstall(null);
+                return;
+            }
+            if (args != null && args.Any(a => string.Equals(a, "--purge", StringComparison.OrdinalIgnoreCase)))
+            {
+                Uninstaller.Purge(null);
                 return;
             }
 

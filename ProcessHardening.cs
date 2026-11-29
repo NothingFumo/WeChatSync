@@ -48,7 +48,7 @@ namespace WeChatSync
             }
         }
 
-        /// <summary>机器标识：机器名 + 用户 SID + 安装目录派生，稳定且不落盘。</summary>
+        /// <summary>机器标识：机器名 + 用户 SID 派生，稳定且不落盘（引导副本与主程序一致）。</summary>
         public static string MachineId()
         {
             var sid = string.Empty;
@@ -62,7 +62,7 @@ namespace WeChatSync
             catch
             {
             }
-            var seed = Environment.MachineName + "|" + sid + "|" + AppDomain.CurrentDomain.BaseDirectory;
+            var seed = Environment.MachineName + "|" + sid;
             using (var sha = SHA256.Create())
             {
                 var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(seed));

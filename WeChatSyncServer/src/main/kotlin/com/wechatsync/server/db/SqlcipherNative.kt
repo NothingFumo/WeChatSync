@@ -7,7 +7,6 @@ import com.sun.jna.Pointer
 import com.sun.jna.ptr.PointerByReference
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 
 /**
  * 原生 SQLCipher 调用失败。
@@ -88,11 +87,17 @@ internal object SqlcipherNative {
         val resource = "/native/$platform/$name"
         val stream = SqlcipherNative::class.java.getResourceAsStream(resource)
             ?: error("缺少原生库资源 $resource（构建见 native/README.md）")
+        val bytes = stream.use { it.readBytes() }
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
         val dir = Path.of(System.getProperty("java.io.tmpdir"), "wcs-sqlcipher", platform)
         Files.createDirectories(dir)
-        val target = dir.resolve(name)
-        stream.use { input ->
-            Files.copy(input, target, StandardCopyOption.REPLACE_EXISTING)
+        // 按内容哈希命名：同版本复用；不同版本共存，避免覆盖正在被其他进程加载的库
+        val target = dir.resolve("$hash-$name")
+        if (!Files.exists(target)) {
+            Files.write(target, bytes)
         }
         return target
     }

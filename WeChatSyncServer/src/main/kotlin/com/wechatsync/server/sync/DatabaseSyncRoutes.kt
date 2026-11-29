@@ -16,10 +16,12 @@ import io.ktor.server.routing.post
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import org.slf4j.LoggerFactory
 
@@ -116,8 +118,27 @@ data class RowWatermarkDto(
     val rowId: Long = 0,
 )
 
-/** JsonElement → JDBC 值:数字/字符串/布尔直转,数组与对象压成 JSON 文本 */
+/** 协议 v2 的带类型值：{t:"n|i|r|s|b", v:...} */
+private fun decodeTyped(obj: JsonObject): Any? {
+    val type = obj["t"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }
+    val value = obj["v"]
+    return when (type) {
+        "n" -> null
+        "i" -> value?.let { runCatching { it.jsonPrimitive.longOrNull }.getOrNull() }
+        "r" -> value?.let { runCatching { it.jsonPrimitive.doubleOrNull }.getOrNull() }
+        "s" -> value?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+        "b" -> value?.let {
+            runCatching { java.util.Base64.getDecoder().decode(it.jsonPrimitive.content) }.getOrNull()
+        }
+        else -> obj.toString()
+    }
+}
+
+/** JsonElement → JDBC 值:协议 v2 带类型对象优先,兼容旧标量;数组与对象压成 JSON 文本 */
 fun Map<String, JsonElement>.toJdbcMap(): Map<String, Any?> = mapValues { (_, v) ->
+    if (v is JsonObject) {
+        return@mapValues decodeTyped(v)
+    }
     when (v) {
         is JsonNull -> null
         is JsonPrimitive -> when {

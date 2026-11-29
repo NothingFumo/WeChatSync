@@ -23,6 +23,65 @@ namespace WeChatSync
         public DateTime UploadedLastWriteUtc { get; set; }
     }
 
+    /// <summary>带类型的行值（协议 v2）：n=null、i=int、r=real、s=text、b=blob(base64)。</summary>
+    public sealed class SqlValue
+    {
+        public string Type { get; private set; }
+        public object Value { get; private set; }
+
+        private SqlValue(string type, object value)
+        {
+            Type = type;
+            Value = value;
+        }
+
+        public static SqlValue Null() { return new SqlValue("n", null); }
+        public static SqlValue Integer(long value) { return new SqlValue("i", value); }
+        public static SqlValue Real(double value) { return new SqlValue("r", value); }
+        public static SqlValue Text(string value) { return new SqlValue("s", value); }
+        public static SqlValue Blob(byte[] value) { return new SqlValue("b", Convert.ToBase64String(value ?? new byte[0])); }
+
+        public IDictionary<string, object> ToJsonObject()
+        {
+            var json = new Dictionary<string, object> { { "t", Type } };
+            if (Type != "n")
+            {
+                json["v"] = Value;
+            }
+            return json;
+        }
+
+        public override string ToString()
+        {
+            if (Type == "n" || Value == null) return string.Empty;
+            return Convert.ToString(Value, CultureInfo.InvariantCulture);
+        }
+
+        public long AsLong()
+        {
+            if (Type == "i" && Value is long) return (long)Value;
+            if (Type == "r" && Value is double) return Convert.ToInt64((double)Value, CultureInfo.InvariantCulture);
+            long parsed;
+            return long.TryParse(ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed) ? parsed : 0;
+        }
+
+        /// <summary>还原为 CLR 值（BLOB → byte[]），供非 JSON 路径使用。</summary>
+        public object ToClrValue()
+        {
+            switch (Type)
+            {
+                case "i":
+                case "r":
+                case "s":
+                    return Value;
+                case "b":
+                    return Convert.FromBase64String((string)Value);
+                default:
+                    return null;
+            }
+        }
+    }
+
     /// <summary>从 WCDB 查询出的单行增量数据。</summary>
     public sealed class DatabaseSyncedRow
     {
@@ -38,7 +97,16 @@ namespace WeChatSync
             json["databaseRelativePath"] = (DatabaseRelativePath ?? string.Empty).Replace('\\', '/');
             json["tableName"] = TableName ?? string.Empty;
             json["rowId"] = RowId;
-            json["values"] = Values ?? new Dictionary<string, object>();
+            var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            if (Values != null)
+            {
+                foreach (var pair in Values)
+                {
+                    var typed = pair.Value as SqlValue;
+                    values[pair.Key] = typed != null ? (object)typed.ToJsonObject() : pair.Value;
+                }
+            }
+            json["values"] = values;
             return json;
         }
     }
@@ -66,6 +134,9 @@ namespace WeChatSync
 
         public string ChangeKind { get; set; }
         public DateTime LastWriteUtc { get; set; }
+
+        /// <summary>库文件创建时间（Ticks）：用于识别客户端删库重建。</summary>
+        public long CreationTimeUtcTicks { get; set; }
         public long Length { get; set; }
         public string RowReadStatus { get; set; }
         public string RowReadError { get; set; }
@@ -97,10 +168,10 @@ namespace WeChatSync
                 }
             }
 
-            // 契约 v1 单一格式：schema + rows（tableName/rowId），服务器按 (表,rowid) upsert
+            // 协议 v2：值带类型（n/i/r/s/b），BLOB 以 base64 无损传输；服务器兼容 v1 标量
             var payload = new Dictionary<string, object>
             {
-                { "protocolVersion", 1 },
+                { "protocolVersion", 2 },
                 { "accountId", item.AccountId ?? string.Empty },
                 { "databaseRelativePath", (item.DatabaseRelativePath ?? string.Empty).Replace("\\", "/") },
                 { "syncMode", "incremental" },

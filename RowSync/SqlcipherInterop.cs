@@ -159,21 +159,22 @@ namespace WeChatSync.RowSync
             switch (sqlite3_column_type(stmt, iCol))
             {
                 case Integer:
-                    return sqlite3_column_int64(stmt, iCol);
+                    return SqlValue.Integer(sqlite3_column_int64(stmt, iCol));
                 case Float:
-                    return sqlite3_column_double(stmt, iCol);
+                    return SqlValue.Real(sqlite3_column_double(stmt, iCol));
                 case Text:
-                    return PtrToStringUtf8(sqlite3_column_text(stmt, iCol));
+                    var text = PtrToStringUtf8(sqlite3_column_text(stmt, iCol));
+                    return text == null ? SqlValue.Null() : SqlValue.Text(text);
                 case Blob:
-                    // BLOB 以 base64 字符串序列化（JavaScriptSerializer 无法直接表达 byte[]）
+                    // BLOB 以 base64 无损传输（协议 v2 的 b 类型）
                     var length = sqlite3_column_bytes(stmt, iCol);
                     var ptr = sqlite3_column_blob(stmt, iCol);
-                    if (length <= 0 || ptr == IntPtr.Zero) return null;
+                    if (length <= 0 || ptr == IntPtr.Zero) return SqlValue.Null();
                     var bytes = new byte[length];
                     Marshal.Copy(ptr, bytes, 0, length);
-                    return Convert.ToBase64String(bytes);
+                    return SqlValue.Blob(bytes);
                 default:
-                    return null;
+                    return SqlValue.Null();
             }
         }
     }

@@ -129,6 +129,17 @@ namespace WeChatSync.RowSync
         {
             var db = connection.GetDatabase(item.PrimaryDatabasePath);
 
+            if (cursorStore != null && item.CreationTimeUtcTicks > 0)
+            {
+                var stored = cursorStore.GetFingerprint(item.AccountId, item.DatabaseRelativePath);
+                if (stored > 0 && stored != item.CreationTimeUtcTicks)
+                {
+                    // 客户端删库/重建：游标归零，全量重读；服务器按 server_id 合并
+                    cursorStore.ResetDatabase(item.AccountId, item.DatabaseRelativePath);
+                }
+                cursorStore.SetFingerprint(item.AccountId, item.DatabaseRelativePath, item.CreationTimeUtcTicks);
+            }
+
             // 表清单（裸 SQL，条件完整生效）
             var tables = SqlcipherInterop.Query(db,
                 "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
@@ -150,10 +161,17 @@ namespace WeChatSync.RowSync
                 var tableName = ConvertToString(GetValue(tableRow, "name"));
                 if (string.IsNullOrWhiteSpace(tableName)) continue;
 
-                var tableSchemaSql = GetValue(tableRow, "sql") == null ? null : Convert.ToString(GetValue(tableRow, "sql"), CultureInfo.InvariantCulture);
+                var schemaValue = GetValue(tableRow, "sql") as SqlValue;
+                var tableSchemaSql = schemaValue == null || schemaValue.Type == "n" ? null : schemaValue.ToString();
                 if (!string.IsNullOrWhiteSpace(tableSchemaSql))
                 {
                     schemaSqls.Add(tableSchemaSql);
+                }
+                if (tableSchemaSql != null
+                    && tableSchemaSql.IndexOf("VIRTUAL TABLE", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    // FTS 虚拟表依赖微信专属分词器，客户端不可读；DDL 已推送，服务器负责重建索引
+                    continue;
                 }
                 if (tableSchemaSql != null
                     && tableSchemaSql.IndexOf("WITHOUT ROWID", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -165,6 +183,12 @@ namespace WeChatSync.RowSync
                 var lastRowId = cursorStore == null
                     ? 0
                     : cursorStore.GetLastRowId(item.AccountId, item.DatabaseRelativePath, tableName);
+                if (cursorStore != null && lastRowId > 0 && ReadMaxRowId(db, tableName) < lastRowId)
+                {
+                    // 客户端清空/删除该表：水位缩水，重置游标从头读（服务器幂等去重）
+                    cursorStore.ResetTable(item.AccountId, item.DatabaseRelativePath, tableName);
+                    lastRowId = 0;
+                }
                 var remaining = maxRows - rows.Count;
 
                 var sql = string.Format(
@@ -239,18 +263,36 @@ namespace WeChatSync.RowSync
 
         private static string ConvertToString(object value)
         {
+            var typed = value as SqlValue;
+            if (typed != null) return typed.ToString();
             return value == null ? string.Empty : Convert.ToString(value, CultureInfo.InvariantCulture);
         }
 
         private static bool TryConvertRowId(object value, out long rowId)
         {
             rowId = 0;
+            var typed = value as SqlValue;
+            if (typed != null)
+            {
+                if (typed.Type != "i" && typed.Type != "r") return false;
+                rowId = typed.AsLong();
+                return true;
+            }
             if (value == null) return false;
             if (value is long) { rowId = (long)value; return true; }
             if (value is int) { rowId = (int)value; return true; }
             if (value is decimal) { rowId = Convert.ToInt64(value, CultureInfo.InvariantCulture); return true; }
             if (value is double) { rowId = Convert.ToInt64(value, CultureInfo.InvariantCulture); return true; }
             return long.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), NumberStyles.Integer, CultureInfo.InvariantCulture, out rowId);
+        }
+
+        private static long ReadMaxRowId(IntPtr db, string tableName)
+        {
+            var rows = SqlcipherInterop.Query(db,
+                "SELECT COALESCE(MAX(rowid),0) AS maxid FROM " + QuoteIdentifier(tableName));
+            if (rows.Count == 0) return 0;
+            long value;
+            return TryConvertRowId(GetValue(rows[0], "maxid"), out value) ? value : 0;
         }
 
         private static string QuoteIdentifier(string identifier)
@@ -261,6 +303,7 @@ namespace WeChatSync.RowSync
         private static object NormalizeJsonValue(object value)
         {
             if (value == null) return null;
+            if (value is SqlValue) return value;
 
             var dictionary = value as IDictionary<string, object>;
             if (dictionary != null)

@@ -2,9 +2,7 @@ package com.wechatsync.server.web
 
 import com.wechatsync.server.OkResponse
 import com.wechatsync.server.api.ClientCommand
-import com.wechatsync.server.api.ClientControlStore
-import com.wechatsync.server.api.DeployCommandResponse
-import com.wechatsync.server.api.DeployTokenStore
+import com.wechatsync.server.api.ClientControlModule
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
@@ -48,8 +46,7 @@ fun Route.webRoutes(
     auth: AdminAuth,
     config: ServerConfig,
     layout: StorageLayout,
-    controlStore: ClientControlStore,
-    deployTokenStore: DeployTokenStore,
+    controlStore: ClientControlModule,
     replicaStore: ReplicaStore,
 ) {
     val log = LoggerFactory.getLogger("WebRoutes")
@@ -93,7 +90,7 @@ fun Route.webRoutes(
 
         post("/clients/{machineId}/command") {
             val machineId = call.parameters["machineId"] ?: ""
-            if (!ClientControlStore.MACHINE_ID.matches(machineId)) {
+            if (!controlStore.isValidMachineId(machineId)) {
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 machineId"))
                 return@post
             }
@@ -102,34 +99,12 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少指令"))
                 return@post
             }
-            // redeploy：在线机器下发指令；离线（心跳过期/无心跳）挂起，由引导任务拉取
-            if (command.name.equals("redeploy", ignoreCase = true)) {
-                val heartbeat = controlStore.heartbeat(machineId)
-                val online = heartbeat != null &&
-                    System.currentTimeMillis() - heartbeat.receivedAt < 120_000L
-                if (!online) {
-                    controlStore.setPendingDeploy(machineId)
-                    call.respond(OkResponse(true))
-                    return@post
-                }
-            }
-            // redeploy 指令由服务器自动附带一次性安装 URL，网页只需下发指令
-            val effective = if (command.name.equals("redeploy", ignoreCase = true) && command.url.isNullOrBlank()) {
-                val (token, _) = deployTokenStore.issue()
-                ClientCommand(command.name, call.baseUrl() + "/api/deploy/install.ps1?t=" + token)
-            } else {
-                command
-            }
-            controlStore.enqueue(machineId, effective)
+            controlStore.command(machineId, command, call.baseUrl())
             call.respond(OkResponse(true))
         }
 
         post("/deploy/token") {
-            val (token, expiresAt) = deployTokenStore.issue()
-            val base = call.baseUrl()
-            val command = "powershell -NoProfile -ExecutionPolicy Bypass -Command " +
-                "\"iwr '$base/api/deploy/install.ps1?t=$token' -UseBasicParsing | iex\""
-            call.respond(DeployCommandResponse(command = command, expiresAt = expiresAt))
+            call.respond(controlStore.issueDeployCommand(call.baseUrl()))
         }
 
         get("/{wxid}/sessions") {

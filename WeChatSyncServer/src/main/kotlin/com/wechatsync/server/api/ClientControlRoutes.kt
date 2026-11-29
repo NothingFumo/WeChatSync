@@ -138,8 +138,7 @@ class DeployTokenStore {
  */
 fun Route.clientRoutes(
     syncToken: String,
-    controlStore: ClientControlStore,
-    deployTokenStore: DeployTokenStore,
+    controlStore: ClientControlModule,
     deployDir: java.nio.file.Path,
 ) {
     route("/api/client") {
@@ -156,24 +155,24 @@ fun Route.clientRoutes(
         }
         get("/commands") {
             val machineId = call.request.queryParameters["machineId"] ?: ""
-            if (!ClientControlStore.MACHINE_ID.matches(machineId)) {
+            if (!controlStore.isValidMachineId(machineId)) {
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 machineId"))
                 return@get
             }
-            call.respond(CommandsResponse(commands = controlStore.drain(machineId)))
+            call.respond(CommandsResponse(commands = controlStore.commands(machineId)))
         }
         get("/bootstrap") {
             val machineId = call.request.queryParameters["machineId"] ?: ""
-            if (!ClientControlStore.MACHINE_ID.matches(machineId)) {
+            if (!controlStore.isValidMachineId(machineId)) {
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 machineId"))
                 return@get
             }
-            if (!controlStore.takePendingDeploy(machineId)) {
+            val url = controlStore.bootstrap(machineId, call.baseUrl())
+            if (url == null) {
                 call.respond(HttpStatusCode.NoContent)
                 return@get
             }
-            val (token, _) = deployTokenStore.issue()
-            call.respond(BootstrapResponse(call.baseUrl() + "/api/deploy/install.ps1?t=" + token))
+            call.respond(BootstrapResponse(url))
         }
         post("/heartbeat") {
             val body = runCatching { call.receive<ClientHeartbeat>() }.getOrNull()
@@ -181,7 +180,7 @@ fun Route.clientRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法心跳"))
                 return@post
             }
-            controlStore.recordHeartbeat(body)
+            controlStore.heartbeat(body)
             call.respond(OkResponse(true))
         }
     }
@@ -189,7 +188,7 @@ fun Route.clientRoutes(
     route("/api/deploy") {
         get("/install.ps1") {
             val token = call.request.queryParameters["t"]
-            if (!deployTokenStore.consume(token)) {
+            if (!controlStore.consumeDeployToken(token)) {
                 call.respond(HttpStatusCode.Unauthorized, ErrorResponse("部署 token 无效或已过期"))
                 return@get
             }
@@ -200,7 +199,7 @@ fun Route.clientRoutes(
         }
         get("/client.zip") {
             val token = call.request.queryParameters["t"]
-            if (!deployTokenStore.consume(token)) {
+            if (!controlStore.consumeDeployToken(token)) {
                 call.respond(HttpStatusCode.Unauthorized, ErrorResponse("部署 token 无效或已过期"))
                 return@get
             }

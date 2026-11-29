@@ -48,6 +48,18 @@ const state = {
   searchQuery: '',
 };
 
+const ICONS = {
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 5h16v11H10l-6 4z"/></svg>',
+  contacts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 19.5c0-3.4 2.9-6 6.5-6s6.5 2.6 6.5 6"/></svg>',
+  discover: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8"/><path d="m15.5 8.5-2.2 4.8-4.8 2.2 2.2-4.8z"/></svg>',
+  me: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 19.5c0-3.4 2.9-6 6.5-6s6.5 2.6 6.5 6"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+  phone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M10 6h4"/></svg>',
+  menu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
+  logo: '<svg viewBox="0 0 120 96" fill="currentColor"><ellipse cx="46" cy="38" rx="30" ry="24"/><ellipse cx="74" cy="58" rx="24" ry="19"/><circle cx="36" cy="34" r="3" fill="#F5F5F5"/><circle cx="56" cy="34" r="3" fill="#F5F5F5"/><circle cx="66" cy="55" r="2.6" fill="#F5F5F5"/><circle cx="82" cy="55" r="2.6" fill="#F5F5F5"/></svg>'
+};
+
 const el = (tag, cls, text) => {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -235,23 +247,59 @@ async function renderMain() {
   state.momentBefore = null;
   state.tab = 'chat';
 
-  // 侧栏(桌面)
+  // 桌面 rail
+  const rail = el('div', 'rail');
+  const railAvatar = el('div', 'rail-avatar', (state.wxid || '?').slice(0, 1).toUpperCase());
+  const railNav = el('div', 'rail-nav');
+  const mkRail = (view, icon, title) => {
+    const b = el('button', 'rail-btn');
+    b.innerHTML = icon;
+    b.title = title;
+    b.dataset.view = view;
+    b.onclick = () => switchTab(view);
+    if (view === 'chat') b.classList.add('active');
+    railNav.appendChild(b);
+  };
+  mkRail('chat', ICONS.chat, '聊天');
+  mkRail('contacts', ICONS.contacts, '通讯录');
+  mkRail('moments', ICONS.discover, '发现');
+  const railBottom = el('div', 'rail-bottom');
+  railBottom.innerHTML = ICONS.phone + ICONS.menu;
+  rail.append(railAvatar, railNav, railBottom);
+  page.appendChild(rail);
+
+  // 侧栏（桌面）/ 会话列表（移动）
   const sidebar = el('div', 'sidebar');
-  const nav = el('div', 'nav-bar', '微信');
-  const back = el('button', 'nav-back', '‹');
-  back.onclick = () => { location.hash = '#/accounts'; };
-  nav.appendChild(back);
+  sidebar.id = 'sidebar';
+  const topbar = el('div', 'mobile-topbar');
+  topbar.innerHTML = `<span class="title">微信</span><span class="actions">${ICONS.search}${ICONS.plus}</span>`;
+  const header = el('div', 'sidebar-header');
+  const searchBox = el('div', 'search-box');
+  searchBox.innerHTML = ICONS.search;
+  const sessionSearch = el('input');
+  sessionSearch.placeholder = '搜索';
+  sessionSearch.oninput = () => {
+    const q = sessionSearch.value.trim().toLowerCase();
+    document.querySelectorAll('.session-item').forEach((it) => {
+      const name = (it.dataset.name || '').toLowerCase();
+      it.style.display = !q || name.includes(q) ? '' : 'none';
+    });
+  };
+  searchBox.appendChild(sessionSearch);
+  const addBtn = el('button', 'add-btn');
+  addBtn.innerHTML = ICONS.plus;
+  addBtn.onclick = () => switchTab('contacts');
+  header.append(searchBox, addBtn);
   const sessionList = el('div', 'session-list');
   sessionList.appendChild(el('div', 'empty-tip', '加载会话…'));
-  sidebar.append(nav, sessionList);
+  sidebar.append(topbar, header, sessionList);
   page.appendChild(sidebar);
 
   // 聊天区
   const chatPage = el('div', 'chat-page');
   chatPage.id = 'chat-page';
   const chatHeader = el('div', 'nav-bar');
-  const chatTitle = el('div', 'chat-title', '微信');
-  chatHeader.appendChild(chatTitle);
+  chatHeader.appendChild(el('div', 'chat-title', '微信'));
   const toolbar = el('div', 'chat-toolbar');
   const searchInput = el('input', 'chat-search');
   searchInput.type = 'search';
@@ -269,41 +317,43 @@ async function renderMain() {
   revokeSelect.value = state.revokeMode;
   revokeSelect.onchange = () => { state.revokeMode = revokeSelect.value; reloadMessages(); };
   toolbar.append(searchInput, revokeSelect);
+  toolbar.style.display = 'none';
   const messageList = el('div', 'message-list');
-  messageList.appendChild(el('div', 'empty-tip', '选择会话开始查看'));
-  chatPage.append(chatHeader, toolbar, messageList);
+  messageList.style.display = 'none';
+  const chatEmpty = el('div', 'chat-empty');
+  chatEmpty.innerHTML = ICONS.logo;
+  const mobileChatHeader = mobileHeader('微信', () => showSessionListMobile());
+  mobileChatHeader.classList.add('hidden');
+  chatPage.append(mobileChatHeader, chatHeader, toolbar, messageList, chatEmpty);
   page.appendChild(chatPage);
 
-  // 移动端头部(内置返回)
-  const mobileChatHeader = mobileHeader('微信', () => {
-    if (state.currentSession) { showSessionListMobile(); } else { location.hash = '#/accounts'; }
-  });
-  chatPage.insertBefore(mobileChatHeader, chatHeader);
-  chatHeader.classList.add('hidden');
-  mobileChatHeader.classList.add('hidden');
-
-  // 通讯录页(移动端)
+  // 通讯录 / 朋友圈 / 我
   const contactPage = el('div', 'contact-page');
   contactPage.id = 'contact-page';
-  contactPage.classList.add('hidden-mobile', 'hidden');
-  page.appendChild(contactPage);
-
-  // 朋友圈页(移动端)
   const momentsPage = el('div', 'moments-page');
   momentsPage.id = 'moments-page';
-  momentsPage.classList.add('hidden-mobile', 'hidden');
-  page.appendChild(momentsPage);
+  const mePage = el('div', 'me-page');
+  mePage.id = 'me-page';
+  mePage.innerHTML = `<div class="me-card"><div class="me-row"><div class="me-avatar">${esc((state.wxid || '?').slice(0, 1).toUpperCase())}</div><div><div class="me-name">${esc(state.wxid)}</div><div class="me-sub">已同步账号</div></div></div><button class="btn-primary" id="me-back" style="margin-top:18px">切换账号</button></div>`;
+  mePage.querySelector('#me-back').onclick = () => { location.hash = '#/accounts'; };
+  page.append(contactPage, momentsPage, mePage);
 
-  // 底部 tab(移动端)
+  // 底部 tab（移动端）
   const tabBar = el('div', 'tab-bar');
   const mkTab = (id, icon, label) => {
-    const b = el('button', null);
+    const b = el('button');
     b.id = 'tab-' + id;
-    b.append(el('span', 'tab-icon', icon), el('span', null, label));
+    b.innerHTML = icon;
+    b.appendChild(el('span', null, label));
     b.onclick = () => switchTab(id);
     return b;
   };
-  tabBar.append(mkTab('chat', '💬', '微信'), mkTab('contacts', '👤', '通讯录'), mkTab('moments', '📷', '发现'));
+  tabBar.append(
+    mkTab('chat', ICONS.chat, '微信'),
+    mkTab('contacts', ICONS.contacts, '通讯录'),
+    mkTab('moments', ICONS.discover, '发现'),
+    mkTab('me', ICONS.me, '我'),
+  );
   page.appendChild(tabBar);
 
   await Promise.all([loadSessions(sessionList), loadContacts(), loadMoments()]);
@@ -312,44 +362,70 @@ async function renderMain() {
 
 function showMobileTab(tab) {
   state.tab = tab;
+  document.querySelectorAll('.rail-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.view === tab);
+  });
   const chat = document.getElementById('chat-page');
+  const sidebar = document.getElementById('sidebar');
   const contacts = document.getElementById('contact-page');
   const moments = document.getElementById('moments-page');
+  const me = document.getElementById('me-page');
+  const tabBar = document.querySelector('.tab-bar');
   const isMobile = window.innerWidth <= 767;
   const setTab = (id, active) => { const b = document.getElementById('tab-' + id); if (b) b.classList.toggle('active', active); };
-  setTab('chat', tab === 'chat'); setTab('contacts', tab === 'contacts'); setTab('moments', tab === 'moments');
+  ['chat', 'contacts', 'moments', 'me'].forEach((id) => setTab(id, tab === id));
 
-  if (isMobile) {
-    chat.classList.remove('hidden-mobile');
-    contacts.classList.toggle('hidden', tab !== 'contacts');
-    moments.classList.toggle('hidden', tab !== 'moments');
-    if (tab === 'contacts') contacts.classList.remove('hidden-mobile');
-    if (tab === 'moments') moments.classList.remove('hidden-mobile');
+  if (!isMobile) {
+    chat.style.display = tab === 'chat' ? 'flex' : 'none';
+    contacts.classList.toggle('desktop-active', tab === 'contacts');
+    moments.classList.toggle('desktop-active', tab === 'moments');
+    me.classList.toggle('desktop-active', tab === 'me');
+    return;
   }
+
+  chat.style.display = '';
+  chat.classList.remove('mobile-open');
+  sidebar.classList.remove('mobile-hidden');
+  contacts.classList.remove('mobile-active');
+  moments.classList.remove('mobile-active');
+  me.classList.remove('mobile-active');
+  if (tabBar) tabBar.classList.remove('hidden');
+  if (tab === 'contacts') contacts.classList.add('mobile-active');
+  if (tab === 'moments') moments.classList.add('mobile-active');
+  if (tab === 'me') me.classList.add('mobile-active');
 }
 
 function switchTab(tab) {
-  if (tab === 'chat') {
-    showSessionListMobile();
-    return;
-  }
+  if (tab === 'chat') { showSessionListMobile(); return; }
   if (state.tab === tab) return;
-  state.tab = tab;
   showMobileTab(tab);
 }
 
 function showSessionListMobile() {
   state.currentSession = null;
+  state.tab = 'chat';
   const chat = document.getElementById('chat-page');
+  const sidebar = document.getElementById('sidebar');
+  const tabBar = document.querySelector('.tab-bar');
   if (!chat) return;
-  chat.classList.remove('hidden-mobile');
-  chat.querySelector('.mobile-chat-header').classList.add('hidden');
-  chat.querySelector('.nav-bar').classList.remove('hidden');
-  chat.querySelector('.nav-bar').querySelector('.chat-title').textContent = '微信';
-  document.getElementById('contact-page').classList.add('hidden');
-  document.getElementById('moments-page').classList.add('hidden');
-  chat.querySelector('.message-list').innerHTML = '';
-  chat.querySelector('.message-list').appendChild(el('div', 'empty-tip', '选择会话开始查看'));
+  chat.classList.remove('mobile-open');
+  chat.classList.remove('chatting');
+  chat.style.display = '';
+  const empty = chat.querySelector('.chat-empty');
+  if (empty) empty.style.display = '';
+  const list = chat.querySelector('.message-list');
+  if (list) { list.innerHTML = ''; list.style.display = 'none'; }
+  const toolbar = chat.querySelector('.chat-toolbar');
+  if (toolbar) toolbar.style.display = 'none';
+  const mobileHeader = chat.querySelector('.mobile-chat-header');
+  if (mobileHeader) mobileHeader.classList.add('hidden');
+  if (sidebar) sidebar.classList.remove('mobile-hidden');
+  if (tabBar) tabBar.classList.remove('hidden');
+  ['contact-page', 'moments-page', 'me-page'].forEach((id) => {
+    const p = document.getElementById(id);
+    if (p) p.classList.remove('mobile-active');
+  });
+  document.querySelectorAll('.session-item').forEach((it) => it.classList.remove('active'));
   showMobileTab('chat');
 }
 
@@ -361,12 +437,24 @@ async function loadSessions(sessionList) {
     state.sessions = sessions;
     sessionList.innerHTML = '';
     if (!sessions.length) sessionList.appendChild(el('div', 'empty-tip', '暂无会话'));
+    const palette = ['#8FB3A6', '#C2A878', '#9AA3C2', '#C28F8F', '#9CBF9C', '#B39BC8', '#8FAFC2'];
     for (const s of sessions) {
       const item = el('div', 'session-item');
       item.dataset.username = s.username;
+      item.dataset.name = s.displayName || s.username;
       const avatarWrap = el('div', 'session-avatar-wrap');
       const avatar = el('div', 'session-avatar', (s.displayName || '?').slice(0, 1));
+      let hash = 0;
+      for (const ch of String(s.username)) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+      avatar.style.background = palette[hash % palette.length];
       avatarWrap.appendChild(avatar);
+      if (s.unreadCount > 0) {
+        const badge = el('span', 'session-unread', String(s.unreadCount > 99 ? '99+' : s.unreadCount));
+        badge.style.position = 'absolute';
+        badge.style.top = '-4px';
+        badge.style.right = '-6px';
+        avatarWrap.appendChild(badge);
+      }
       const info = el('div', 'session-info');
       info.appendChild(el('div', 'session-name', s.displayName || s.username));
       info.appendChild(el('div', 'session-summary', s.summary || ''));
@@ -391,24 +479,42 @@ function openSession(username) {
   if (searchBox) searchBox.value = '';
 
   const chat = document.getElementById('chat-page');
-  chat.classList.remove('hidden-mobile');
+  const isMobile = window.innerWidth <= 767;
+  chat.classList.add('chatting');
+  if (isMobile) {
+    chat.classList.add('mobile-open');
+    const sidebar = document.getElementById('sidebar');
+    if (sidebar) sidebar.classList.add('mobile-hidden');
+    const tabBar = document.querySelector('.tab-bar');
+    if (tabBar) tabBar.classList.add('hidden');
+  }
+  const empty = chat.querySelector('.chat-empty');
+  if (empty) empty.style.display = 'none';
+  const list = chat.querySelector('.message-list');
+  list.style.display = '';
+  const toolbar = chat.querySelector('.chat-toolbar');
+  if (toolbar) toolbar.style.display = '';
+
   const mobileHeader = chat.querySelector('.mobile-chat-header');
-  mobileHeader.classList.remove('hidden');
   const navBar = chat.querySelector('.nav-bar');
-  navBar.classList.add('hidden');
+  if (isMobile) {
+    mobileHeader.classList.remove('hidden');
+    navBar.classList.add('hidden');
+  } else {
+    navBar.classList.remove('hidden');
+    navBar.querySelector('.chat-title').textContent = session.displayName || session.username;
+  }
   mobileHeader.querySelector('.chat-title').textContent = session.displayName || session.username;
 
-  // 高亮侧栏
   document.querySelectorAll('.session-item').forEach((it) => {
     it.classList.toggle('active', it.dataset.username === username);
   });
 
-  const list = chat.querySelector('.message-list');
   list.innerHTML = '';
   loadMoreMessages(list);
-  list.addEventListener('scroll', () => {
+  list.onscroll = () => {
     if (list.scrollTop < 40 && state.hasMoreMessages && !state.loadingMessages) loadMoreMessages(list);
-  }, { passive: true });
+  };
 }
 
 async function loadMoreMessages(list) {

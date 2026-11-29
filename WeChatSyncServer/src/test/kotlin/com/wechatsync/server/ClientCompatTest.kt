@@ -167,6 +167,10 @@ class ClientCompatTest {
     fun rowLevelContractKeyNames() = testApplication {
         val cfg = testConfig()
         application { module(cfg) }
+        val key = "33".repeat(32)
+        val keysDir = cfg.dataDir.resolve("accounts/wxid_c_rows/keys")
+        Files.createDirectories(keysDir)
+        Files.writeString(keysDir.resolve("1.txt"), "dbKey: $key\n")
         val payload = """
             {
               "protocolVersion": 1,
@@ -201,12 +205,11 @@ class ClientCompatTest {
 
         // 落库后应自动建 sort_seq 表达式索引(消息分页加速)
         val dbFile = cfg.dataDir.resolve("accounts/wxid_c_rows/db/db_storage/message/message_0.db.sqlite")
-        java.sql.DriverManager.getConnection("jdbc:sqlite:${dbFile.toAbsolutePath()}").use { conn ->
-            conn.createStatement().use { st ->
-                st.executeQuery("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%_sort'").use { rs ->
-                    assertTrue(rs.next(), "应建立 sort_seq 表达式索引")
-                }
-            }
+        com.wechatsync.server.db.SqlcipherDb.open(dbFile, key).use { conn ->
+            assertTrue(
+                conn.query("SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'idx_%_sort'").isNotEmpty(),
+                "应建立 sort_seq 表达式索引",
+            )
         }
     }
 
@@ -215,17 +218,23 @@ class ClientCompatTest {
     fun webQueriesAfterSync() = testApplication {
         val cfg = testConfig()
         application { module(cfg) }
+        val key = "44".repeat(32)
+        val keysDir = cfg.dataDir.resolve("accounts/wxid_c_web/keys")
+        Files.createDirectories(keysDir)
+        Files.writeString(keysDir.resolve("1.txt"), "dbKey: $key\n")
         // 先同步消息 + 会话
         val msgPayload = """
             {
               "accountId": "wxid_c_web",
               "databaseRelativePath": "db_storage/message/message_0.db",
-              "schema": ["CREATE TABLE IF NOT EXISTS Msg_168522cab0c1c66b78bd8b6c634af06b (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, sort_seq INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content TEXT)",
+              "schema": ["CREATE TABLE IF NOT EXISTS Msg_168522cab0c1c66b78bd8b6c634af06b (local_id INTEGER PRIMARY KEY, server_id INTEGER, local_type INTEGER, sort_seq INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER)",
+                         "CREATE TABLE IF NOT EXISTS _wcs_anti_revoke_archive_Msg_168522cab0c1c66b78bd8b6c634af06b (local_id INTEGER, server_id INTEGER, local_type INTEGER, sort_seq INTEGER, real_sender_id INTEGER, create_time INTEGER, message_content TEXT, WCDB_CT_message_content INTEGER, _wcs_source_rowid INTEGER)",
                          "CREATE TABLE IF NOT EXISTS Name2Id (user_name TEXT PRIMARY KEY, is_session INTEGER)"],
               "rows": [
                 {"tableName": "Name2Id", "rowId": 1, "values": {"user_name": "wxid_c_web", "is_session": 0}},
-                {"tableName": "Msg_168522cab0c1c66b78bd8b6c634af06b", "rowId": 1, "values": {"local_id": 1, "server_id": 1001, "local_type": 1, "sort_seq": 1000, "real_sender_id": 2, "create_time": 1788000000, "message_content": "原文内容"}},
-                {"tableName": "Msg_168522cab0c1c66b78bd8b6c634af06b", "rowId": 2, "values": {"local_id": 2, "server_id": 1002, "local_type": 10000, "sort_seq": 1001, "real_sender_id": 2, "create_time": 1788000001, "message_content": "<sysmsg type=\"revokemsg\"><newmsgid>1001</newmsgid></sysmsg>"}}
+                {"tableName": "Msg_168522cab0c1c66b78bd8b6c634af06b", "rowId": 1, "values": {"local_id": 1, "server_id": 1001, "local_type": 1, "sort_seq": 1000, "real_sender_id": 2, "create_time": 1788000000, "message_content": "原文内容", "WCDB_CT_message_content": 0}},
+                {"tableName": "Msg_168522cab0c1c66b78bd8b6c634af06b", "rowId": 2, "values": {"local_id": 2, "server_id": 1002, "local_type": 10000, "sort_seq": 1001, "real_sender_id": 2, "create_time": 1788000001, "message_content": "<sysmsg type=\"revokemsg\"><newmsgid>1001</newmsgid></sysmsg>", "WCDB_CT_message_content": 0}},
+                {"tableName": "_wcs_anti_revoke_archive_Msg_168522cab0c1c66b78bd8b6c634af06b", "rowId": 1, "values": {"local_id": 1, "server_id": 1001, "local_type": 1, "sort_seq": 1000, "real_sender_id": 2, "create_time": 1788000000, "message_content": "原文内容", "WCDB_CT_message_content": 0, "_wcs_source_rowid": 1}}
               ],
               "hasMoreRows": false
             }
@@ -243,11 +252,13 @@ class ClientCompatTest {
         val dbFile = cfg.dataDir.resolve("accounts/wxid_c_web/db/db_storage/message/message_0.db.sqlite")
         var diag = "dbExists=" + Files.exists(dbFile)
         if (Files.exists(dbFile)) {
-            java.sql.DriverManager.getConnection("jdbc:sqlite:${dbFile.toAbsolutePath()}").use { conn ->
-                conn.createStatement().use { st ->
-                    diag += " tables=" + st.executeQuery("SELECT group_concat(name) FROM sqlite_master WHERE type='table'").use { rs -> rs.next(); rs.getString(1) }
-                    diag += " count=" + st.executeQuery("SELECT COUNT(*) FROM \"Msg_168522cab0c1c66b78bd8b6c634af06b\"").use { rs -> rs.next(); rs.getInt(1) }
-                }
+            com.wechatsync.server.db.SqlcipherDb.open(dbFile, key).use { conn ->
+                diag += " tables=" + conn.queryOne(
+                    "SELECT group_concat(name) AS n FROM sqlite_master WHERE type='table'"
+                )?.get("n")
+                diag += " count=" + (conn.queryOne(
+                    "SELECT COUNT(*) AS c FROM \"Msg_168522cab0c1c66b78bd8b6c634af06b\""
+                )?.get("c") as? Number)?.toInt()
             }
         }
 
@@ -269,8 +280,14 @@ class ClientCompatTest {
         }
         assertEquals(HttpStatusCode.OK, msgResp.status, diag)
         val body = msgResp.bodyAsText()
-        assertTrue(body.contains("原文内容"), "应返回原文行: $body")
         assertTrue(body.contains("\"isRevoke\":true"), "撤回行应标记: $body")
-        assertTrue(body.contains("\"revokeOriginal\":\"原文内容\""), "撤回应关联原文: $body")
+        assertTrue(body.contains("\"revokeOriginal\":null"), "默认原样模式不返回原文: $body")
+
+        val origResp = client.get("/api/web/wxid_c_web/messages?session=wxid_friend_abc&limit=10&revoke=original") {
+            header("Authorization", "Bearer $token")
+        }
+        assertEquals(HttpStatusCode.OK, origResp.status, diag)
+        val origBody = origResp.bodyAsText()
+        assertTrue(origBody.contains("\"revokeOriginal\":\"原文内容\""), "original 模式应关联归档原文: $origBody")
     }
 }

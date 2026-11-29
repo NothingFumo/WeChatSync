@@ -130,6 +130,10 @@ class SecurityTest {
     fun walModeEnabled() = testApplication {
         val cfg = testConfig()
         application { module(cfg) }
+        val key = "66".repeat(32)
+        val keysDir = cfg.dataDir.resolve("accounts/wxid_wal/keys")
+        Files.createDirectories(keysDir)
+        Files.writeString(keysDir.resolve("1.txt"), "dbKey: $key\n")
         val payload = """
             {
               "databaseRelativePath": "db_storage/message/message_0.db",
@@ -146,13 +150,9 @@ class SecurityTest {
         }
         assertEquals(HttpStatusCode.OK, resp.status)
         val dbFile = cfg.dataDir.resolve("accounts/wxid_wal/db/db_storage/message/message_0.db.sqlite")
-        java.sql.DriverManager.getConnection("jdbc:sqlite:${dbFile.toAbsolutePath()}").use { conn ->
-            conn.createStatement().use { st ->
-                st.executeQuery("PRAGMA journal_mode").use { rs ->
-                    rs.next()
-                    assertEquals("wal", rs.getString(1).lowercase(), "journal_mode 应为 wal")
-                }
-            }
+        com.wechatsync.server.db.SqlcipherDb.open(dbFile, key).use { conn ->
+            val mode = conn.queryOne("PRAGMA journal_mode")?.get("journal_mode") as? String
+            assertEquals("wal", mode?.lowercase(), "journal_mode 应为 wal")
         }
     }
 

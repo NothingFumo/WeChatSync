@@ -1,9 +1,7 @@
 package com.wechatsync.server.db
 
 import java.nio.file.Path
-import java.sql.Connection
-import java.sql.DriverManager
-import java.sql.SQLException
+import java.util.concurrent.ConcurrentHashMap
 import org.slf4j.LoggerFactory
 
 /** 一行同步数据:表名 + SQLite rowid + 列值映射 */
@@ -14,24 +12,20 @@ data class SyncedRow(
 )
 
 /**
- * 单个微信数据库的重建副本(message_*.db 等)。
+ * 单个微信数据库的**加密重建库**(message_*.db 等)。
  *
- * 服务器不接触微信加密库:客户端读取 SQLCipher 明文行后经
- * POST /api/sync/database-changes 推送。本类:
- * 1. 首同步执行微信原始 DDL(schema),已存在对象幂等跳过;
- * 2. 每个请求一个事务:批量查 _sync_meta 水位 → 过滤已同步行 → upsert + 记录水位;
- * 3. upsert 用无 target 的 ON CONFLICT DO UPDATE(命中任意唯一约束即更新),
- *    微信表均有 INTEGER PRIMARY KEY/唯一键,语义为按主键更新。
+ * - 服务器用 dbKey 写 SQLCipher 库,磁盘无明文副本;
+ * - 统一写路径:先按 `server_id` 定位,存在则更新,不存在则插入;
+ * - 插入时客户端 `local_id` 冲突(客户端删库重建后重号)则改用 `MAX(local_id)+1`,
+ *   合并语义由展示层按时间排序保证;
+ * - 归档表 `_wcs_anti_revoke_archive_<表>` 的行到达后,对主表执行幂等删除
+ *   (`server_id` 优先,回退 `_wcs_source_rowid`),归档表自身只增不删。
  */
 class ReplicaDatabase private constructor(
     val dbPath: Path,
+    private val keyHex: String,
 ) {
     private val log = LoggerFactory.getLogger("ReplicaDatabase")
-
-    private fun connect(): Connection {
-        dbPath.parent?.toFile()?.mkdirs()
-        return DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}?busy_timeout=30000&journal_mode=WAL")
-    }
 
     /**
      * 应用一批变更,返回实际写入行数。整个批次一个事务。
@@ -40,134 +34,166 @@ class ReplicaDatabase private constructor(
      */
     fun applyBatch(schemaSqls: List<String>, rows: List<SyncedRow>): Int {
         if (rows.isEmpty() && schemaSqls.isEmpty()) return 0
-        // 同库串行化:避免并发写事务互相锁库(SQLITE_BUSY)
         val lock = pathLocks.computeIfAbsent(dbPath.toString()) { Any() }
         return synchronized(lock) {
-            doApplyBatch(schemaSqls, rows)
-        }
-    }
+            SqlcipherDb.open(dbPath, keyHex).use { db ->
+                db.exec("PRAGMA journal_mode=WAL")
+                db.beginImmediate()
+                try {
+                    ensureMetaTable(db)
+                    for (sql in schemaSqls) {
+                        try {
+                            db.exec(sql)
+                        } catch (e: SqlcipherException) {
+                            if (!isAlreadyExists(e)) log.warn("schema 跳过: {}", e.message)
+                        }
+                    }
+                    ensureSortSeqIndexes(db)
 
-    private fun doApplyBatch(schemaSqls: List<String>, rows: List<SyncedRow>): Int {
-        return connect().use { conn ->
-            conn.autoCommit = false
-            try {
-                ensureMetaTable(conn)
-                for (sql in schemaSqls) {
-                    runCatching { conn.createStatement().use { it.execute(sql) } }
-                        .onFailure { e -> if (!isAlreadyExists(e)) log.warn("schema 跳过: {}", e.message) }
+                    var applied = 0
+                    val seen = querySyncedKeys(db, rows.map { metaKey(it.tableName, it.rowId) })
+                    for (row in rows) {
+                        val key = metaKey(row.tableName, row.rowId)
+                        if (!seen.add(key)) continue
+                        if (row.tableName.startsWith(ARCHIVE_PREFIX)) {
+                            handleArchiveRow(db, row)
+                        } else {
+                            writeRow(db, row)
+                        }
+                        insertMeta(db, key)
+                        applied++
+                    }
+                    db.commit()
+                    applied
+                } catch (e: Exception) {
+                    db.rollback()
+                    throw e
                 }
-                ensureSortSeqIndexes(conn)
-
-                var applied = 0
-                val seen = querySyncedKeys(conn, rows.map { metaKey(it.tableName, it.rowId) })
-                for (row in rows) {
-                    val key = metaKey(row.tableName, row.rowId)
-                    if (!seen.add(key)) continue
-                    upsertRow(conn, row)
-                    insertMeta(conn, key)
-                    applied++
-                }
-                conn.commit()
-                applied
-            } catch (e: Exception) {
-                conn.rollback()
-                throw e
             }
         }
     }
 
     /**
      * 为含 sort_seq 列的表补表达式索引(消息分页加速):
-     * CREATE INDEX ... ON <table>(COALESCE(sort_seq, create_time * 1000))
-     * 与 WebQueries 分页查询表达式完全一致,索引可直接命中。
+     * CREATE INDEX ... ON <table>(COALESCE(sort_seq, create_time * 1000))。
      */
-    private fun ensureSortSeqIndexes(conn: Connection) {
-        val tables = mutableListOf<String>()
-        conn.createStatement().use { st ->
-            st.executeQuery(
+    private fun ensureSortSeqIndexes(db: SqlcipherDb) {
+        val tables = runCatching {
+            db.query(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name != '_sync_meta'"
-            ).use { rs -> while (rs.next()) tables.add(rs.getString(1)) }
-        }
+            ).mapNotNull { it["name"] as? String }
+        }.getOrDefault(emptyList())
         for (table in tables) {
             val cols = runCatching {
-                conn.createStatement().use { st ->
-                    st.executeQuery("PRAGMA table_info(\"$table\")").use { rs ->
-                        val list = mutableListOf<String>()
-                        while (rs.next()) list.add(rs.getString(2))
-                        list
-                    }
-                }
+                db.query("PRAGMA table_info(${quote(table)})").mapNotNull { it["name"] as? String }
             }.getOrDefault(emptyList())
-            // 表达式索引需与查询 COALESCE(sort_seq, create_time * 1000) 完全一致:两列都必须存在
             if ("sort_seq" !in cols || "create_time" !in cols) continue
             runCatching {
-                conn.createStatement().use {
-                    it.execute("CREATE INDEX IF NOT EXISTS \"idx_${table}_sort\" ON \"$table\"(COALESCE(sort_seq, create_time * 1000))")
-                }
+                db.exec(
+                    "CREATE INDEX IF NOT EXISTS ${quote("idx_${table}_sort")} ON ${quote(table)}" +
+                        "(COALESCE(sort_seq, create_time * 1000))"
+                )
             }.onFailure { e -> log.warn("sort_seq 索引建立失败 {}: {}", table, e.message) }
         }
     }
 
-    private fun ensureMetaTable(conn: Connection) {
-        conn.createStatement().use {
-            it.execute("CREATE TABLE IF NOT EXISTS _sync_meta (key TEXT PRIMARY KEY, value TEXT)")
-        }
+    private fun ensureMetaTable(db: SqlcipherDb) {
+        db.exec("CREATE TABLE IF NOT EXISTS _sync_meta (key TEXT PRIMARY KEY, value TEXT)")
     }
 
-    /** 查询已同步水位键,返回集合 */
-    private fun querySyncedKeys(conn: Connection, keys: List<String>): MutableSet<String> {
+    private fun querySyncedKeys(db: SqlcipherDb, keys: List<String>): MutableSet<String> {
         val result = HashSet<String>()
         if (keys.isEmpty()) return result
-        // SQLite 变量上限 ~999,分块查询
         keys.chunked(500).forEach { chunk ->
             val placeholders = chunk.joinToString(",") { "?" }
-            conn.prepareStatement("SELECT key FROM _sync_meta WHERE key IN ($placeholders)").use { ps ->
-                chunk.forEachIndexed { i, k -> ps.setString(i + 1, k) }
-                ps.executeQuery().use { rs ->
-                    while (rs.next()) result.add(rs.getString(1))
-                }
+            db.query("SELECT key FROM _sync_meta WHERE key IN ($placeholders)", chunk).forEach { row ->
+                (row["key"] as? String)?.let { result.add(it) }
             }
         }
         return result
     }
 
-    private fun upsertRow(conn: Connection, row: SyncedRow) {
+    /**
+     * 统一写路径:
+     * 1. `server_id` 已存在 → 更新该行(客户端删库重建后 local_id 会重号);
+     * 2. 不存在 → 插入;客户端 local_id 已被别的 server_id 占用时改用 MAX+1。
+     */
+    private fun writeRow(db: SqlcipherDb, row: SyncedRow) {
         val values = row.values
-        if (values.isEmpty()) {
-            // 空 values 的占位行:仅记录水位,不写数据
-            return
+        if (values.isEmpty()) return
+        val table = quote(row.tableName)
+        val hasLocalId = "local_id" in values
+        val serverId = (values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
+
+        if (serverId != null) {
+            val existing = runCatching {
+                db.queryOne("SELECT rowid AS rid FROM $table WHERE server_id = ? LIMIT 1", listOf(serverId))
+            }.getOrNull()
+            if (existing != null) {
+                val rid = (existing["rid"] as? Number)?.toLong() ?: return
+                val updateCols = values.keys.filter { it != "local_id" }
+                if (updateCols.isEmpty()) return
+                val sets = updateCols.joinToString(",") { "${quote(it)} = ?" }
+                db.execute("UPDATE $table SET $sets WHERE rowid = ?", updateCols.map { values[it] } + rid)
+                return
+            }
         }
-        val cols = values.keys.toList()
+
+        var localId = (values["local_id"] as? Number)?.toLong()
+        if (hasLocalId && localId != null && localId > 0) {
+            val conflict = runCatching {
+                db.queryOne("SELECT 1 AS x FROM $table WHERE local_id = ? LIMIT 1", listOf(localId))
+            }.getOrNull()
+            if (conflict != null) localId = null
+        }
+        if (hasLocalId && localId == null) {
+            localId = (db.queryOne("SELECT COALESCE(MAX(local_id),0)+1 AS id FROM $table")?.get("id") as? Number)?.toLong()
+        }
+
+        val insertValues = values.toMutableMap()
+        if (hasLocalId && localId != null) insertValues["local_id"] = localId
+        val cols = insertValues.keys.toList()
         val placeholders = cols.joinToString(",") { "?" }
-        val updates = cols.joinToString(",") { "${quote(it)} = excluded.${quote(it)}" }
-        val sql = "INSERT INTO ${quote(row.tableName)} (${cols.joinToString(",") { quote(it) }}) " +
-            "VALUES ($placeholders) ON CONFLICT DO UPDATE SET $updates"
-        conn.prepareStatement(sql).use { ps ->
-            cols.forEachIndexed { i, c -> ps.setObject(i + 1, values[c]) }
-            ps.executeUpdate()
+        db.execute(
+            "INSERT INTO $table (${cols.joinToString(",") { quote(it) }}) VALUES ($placeholders)",
+            cols.map { insertValues[it] },
+        )
+    }
+
+    /** 归档行:先保留归档行,再对主表执行幂等删除。 */
+    private fun handleArchiveRow(db: SqlcipherDb, row: SyncedRow) {
+        writeRow(db, row)
+        val sourceTable = row.tableName.removePrefix(ARCHIVE_PREFIX)
+        if (sourceTable == row.tableName || sourceTable.isEmpty()) return
+        val source = quote(sourceTable)
+        val serverId = (row.values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
+        val sourceRowid = (row.values["_wcs_source_rowid"] as? Number)?.toLong()
+        when {
+            serverId != null -> db.execute("DELETE FROM $source WHERE server_id = ?", listOf(serverId))
+            sourceRowid != null -> db.execute("DELETE FROM $source WHERE rowid = ?", listOf(sourceRowid))
         }
     }
 
-    private fun insertMeta(conn: Connection, key: String) {
-        conn.prepareStatement("INSERT OR REPLACE INTO _sync_meta (key, value) VALUES (?, ?)").use { ps ->
-            ps.setString(1, key)
-            ps.setString(2, java.time.Instant.now().toString())
-            ps.executeUpdate()
-        }
+    private fun insertMeta(db: SqlcipherDb, key: String) {
+        db.execute(
+            "INSERT OR REPLACE INTO _sync_meta (key, value) VALUES (?, ?)",
+            listOf(key, java.time.Instant.now().toString()),
+        )
     }
 
     private fun quote(identifier: String): String =
         "\"" + identifier.replace("\"", "\"\"") + "\""
 
     private fun isAlreadyExists(e: Throwable): Boolean =
-        e is SQLException && (e.message?.contains("already exists", ignoreCase = true) == true ||
-            e.message?.contains("duplicate column", ignoreCase = true) == true)
+        e.message?.contains("already exists", ignoreCase = true) == true ||
+            e.message?.contains("duplicate column", ignoreCase = true) == true
 
     private fun metaKey(table: String, rowId: Long) = "row:$table:$rowId"
 
     companion object {
-        private val pathLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        private const val ARCHIVE_PREFIX = "_wcs_anti_revoke_archive_"
+        private val pathLocks = ConcurrentHashMap<String, Any>()
 
-        fun open(dbPath: Path): ReplicaDatabase = ReplicaDatabase(dbPath)
+        fun open(dbPath: Path, keyHex: String): ReplicaDatabase = ReplicaDatabase(dbPath, keyHex)
     }
 }

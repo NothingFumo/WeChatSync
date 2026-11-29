@@ -13,7 +13,6 @@ import io.ktor.server.testing.testApplication
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.file.Files
-import java.sql.DriverManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -56,6 +55,10 @@ class DatabaseSyncTest {
     fun applyBatchThenIdempotentReplay() = testApplication {
         val cfg = testConfig()
         application { module(cfg) }
+        val key = "55".repeat(32)
+        val keysDir = cfg.dataDir.resolve("accounts/wxid_test/keys")
+        Files.createDirectories(keysDir)
+        Files.writeString(keysDir.resolve("1.txt"), "dbKey: $key\n")
         val headers: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {
             header("Authorization", "Bearer test-token-123")
             header("X-Account", "wxid_test")
@@ -81,22 +84,10 @@ class DatabaseSyncTest {
         // 验证落库内容
         val dbFile = cfg.dataDir.resolve("accounts/wxid_test/db/db_storage/message/message_0.db.sqlite")
         assertTrue(Files.exists(dbFile), "重建库文件应存在")
-        DriverManager.getConnection("jdbc:sqlite:${dbFile.toAbsolutePath()}").use { conn ->
-            conn.createStatement().use { st ->
-                val rs = st.executeQuery("SELECT COUNT(*) FROM Msg_abc")
-                rs.next()
-                assertEquals(2, rs.getInt(1), "Msg_abc 应有 2 行")
-            }
-            conn.createStatement().use { st ->
-                val rs = st.executeQuery("SELECT content FROM Msg_abc WHERE local_id = 1")
-                rs.next()
-                assertEquals("hello", rs.getString(1))
-            }
-            conn.createStatement().use { st ->
-                val rs = st.executeQuery("SELECT COUNT(*) FROM _sync_meta")
-                rs.next()
-                assertEquals(3, rs.getInt(1), "水位应记录 3 个键")
-            }
+        com.wechatsync.server.db.SqlcipherDb.open(dbFile, key).use { conn ->
+            assertEquals(2, (conn.queryOne("SELECT COUNT(*) AS c FROM Msg_abc")?.get("c") as? Number)?.toInt(), "Msg_abc 应有 2 行")
+            assertEquals("hello", conn.queryOne("SELECT content FROM Msg_abc WHERE local_id = 1")?.get("content"))
+            assertEquals(3, (conn.queryOne("SELECT COUNT(*) AS c FROM _sync_meta")?.get("c") as? Number)?.toInt(), "水位应记录 3 个键")
         }
     }
 

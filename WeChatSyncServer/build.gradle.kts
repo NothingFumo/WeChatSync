@@ -22,6 +22,8 @@ dependencies {
     implementation("io.ktor:ktor-server-call-logging:$ktorVersion")
     implementation("io.ktor:ktor-server-status-pages:$ktorVersion")
     implementation("org.xerial:sqlite-jdbc:3.49.1.0")
+    implementation("net.java.dev.jna:jna:5.14.0")
+    implementation("com.github.luben:zstd-jni:1.5.7-4")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("ch.qos.logback:logback-classic:1.5.18")
 

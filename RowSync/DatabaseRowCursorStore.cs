@@ -51,6 +51,78 @@ namespace WeChatSync.RowSync
             }
         }
 
+        /// <summary>库文件创建时间指纹：变化说明客户端删库/重建，需重置该库全部游标。</summary>
+        public long GetFingerprint(string accountId, string databaseRelativePath)
+        {
+            lock (_syncRoot)
+            {
+                long value;
+                return _cursors.TryGetValue(GetKey(accountId, databaseRelativePath, FingerprintTable), out value)
+                    ? value
+                    : 0;
+            }
+        }
+
+        public void SetFingerprint(string accountId, string databaseRelativePath, long ticks)
+        {
+            lock (_syncRoot)
+            {
+                var key = GetKey(accountId, databaseRelativePath, FingerprintTable);
+                long current;
+                if (!_cursors.TryGetValue(key, out current) || current != ticks)
+                {
+                    _cursors[key] = ticks;
+                    Persist();
+                }
+            }
+        }
+
+        /// <summary>重置单表游标（水位缩水：客户端删除/清空该表）。</summary>
+        public void ResetTable(string accountId, string databaseRelativePath, string tableName)
+        {
+            lock (_syncRoot)
+            {
+                if (_cursors.Remove(GetKey(accountId, databaseRelativePath, tableName)))
+                {
+                    Persist();
+                }
+            }
+        }
+
+        /// <summary>重置整库游标（文件指纹变化：客户端删库重建）。</summary>
+        public void ResetDatabase(string accountId, string databaseRelativePath)
+        {
+            lock (_syncRoot)
+            {
+                var prefix = (accountId ?? string.Empty) + "/" + (databaseRelativePath ?? string.Empty) + "/";
+                var remove = new List<string>();
+                foreach (var key in _cursors.Keys)
+                {
+                    string identity;
+                    try
+                    {
+                        identity = Encoding.UTF8.GetString(Convert.FromBase64String(key));
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                    if (identity.StartsWith(prefix, StringComparison.Ordinal))
+                    {
+                        remove.Add(key);
+                    }
+                }
+                if (remove.Count == 0) return;
+                foreach (var key in remove)
+                {
+                    _cursors.Remove(key);
+                }
+                Persist();
+            }
+        }
+
+        private const string FingerprintTable = "#fingerprint";
+
         private static string GetKey(string accountId, string databaseRelativePath, string tableName)
         {
             var identity = (accountId ?? string.Empty) + "/" + (databaseRelativePath ?? string.Empty) + "/" + (tableName ?? string.Empty);

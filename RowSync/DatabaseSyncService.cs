@@ -98,6 +98,7 @@ namespace WeChatSync.RowSync
                 PrimaryDatabasePath = primarySourcePath,
                 ChangeKind = "changed",
                 LastWriteUtc = info.LastWriteTimeUtc,
+                CreationTimeUtcTicks = info.CreationTimeUtc.Ticks,
                 Length = info.Length,
                 RowReadStatus = "pending",
                 Rows = new List<DatabaseSyncedRow>(),

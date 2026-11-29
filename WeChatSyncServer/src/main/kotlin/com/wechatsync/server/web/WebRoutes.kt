@@ -91,6 +91,20 @@ fun Route.webRoutes(
             call.respond(queries.messages(wxid, session, before, limit, revoke))
         }
 
+        get("/{wxid}/search") {
+            val wxid = call.parameters["wxid"] ?: ""
+            val q = call.request.queryParameters["q"] ?: ""
+            if (q.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 q 参数"))
+                return@get
+            }
+            val session = call.request.queryParameters["session"]
+            val before = call.request.queryParameters["before"]?.toLongOrNull()
+            val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 200)
+            val includeRevoked = call.request.queryParameters["includeRevoked"] == "true"
+            call.respond(queries.search(wxid, q, session, before, limit, includeRevoked))
+        }
+
         get("/{wxid}/contacts") {
             call.respond(queries.contacts(call.parameters["wxid"] ?: ""))
         }

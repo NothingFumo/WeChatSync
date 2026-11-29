@@ -26,6 +26,7 @@ class ReplicaDatabase private constructor(
     private val keyHex: String,
 ) {
     private val log = LoggerFactory.getLogger("ReplicaDatabase")
+    private val isFts = dbPath.toString().replace('\\', '/').contains("message_fts.db")
 
     /**
      * 应用一批变更,返回实际写入行数。整个批次一个事务。
@@ -36,7 +37,7 @@ class ReplicaDatabase private constructor(
         if (rows.isEmpty() && schemaSqls.isEmpty()) return 0
         val lock = pathLocks.computeIfAbsent(dbPath.toString()) { Any() }
         return synchronized(lock) {
-            SqlcipherDb.open(dbPath, keyHex).use { db ->
+            SqlcipherDb.open(dbPath, keyHex, registerTokenizer = isFts).use { db ->
                 db.exec("PRAGMA journal_mode=WAL")
                 db.beginImmediate()
                 try {
@@ -121,6 +122,11 @@ class ReplicaDatabase private constructor(
     private fun writeRow(db: SqlcipherDb, row: SyncedRow) {
         val values = row.values
         if (values.isEmpty()) return
+        if (isFts && row.tableName.endsWith("_content", ignoreCase = true)) {
+            // _content 是 FTS5 内部影子表：只写虚拟表，由 FTS5 维护内容与索引
+            indexFtsRow(db, row)
+            return
+        }
         val table = quote(row.tableName)
         val hasLocalId = "local_id" in values
         val serverId = (values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
@@ -154,10 +160,38 @@ class ReplicaDatabase private constructor(
         if (hasLocalId && localId != null) insertValues["local_id"] = localId
         val cols = insertValues.keys.toList()
         val placeholders = cols.joinToString(",") { "?" }
+        val verb = if (isFts) "INSERT OR REPLACE INTO" else "INSERT INTO"
         db.execute(
-            "INSERT INTO $table (${cols.joinToString(",") { quote(it) }}) VALUES ($placeholders)",
+            "$verb $table (${cols.joinToString(",") { quote(it) }}) VALUES ($placeholders)",
             cols.map { insertValues[it] },
         )
+        if (isFts && row.tableName.endsWith("_content", ignoreCase = true)) {
+            indexFtsRow(db, row)
+        }
+    }
+
+    /** 内容行 → 插入 FTS5 虚拟表（FTS5 自动维护 _content/_data/_idx 影子表）。 */
+    private fun indexFtsRow(db: SqlcipherDb, row: SyncedRow) {
+        val ftsTable = row.tableName.removeSuffix("_content")
+        if (ftsTable == row.tableName) return
+        val columns = runCatching {
+            db.query("PRAGMA table_info(${quote(ftsTable)})").mapNotNull { it["name"] as? String }
+        }.getOrDefault(emptyList())
+        if (columns.isEmpty()) return
+        val values = columns.mapIndexed { index, _ ->
+            val raw = row.values["c$index"] ?: return@mapIndexed null
+            if (raw is ByteArray) raw.toString(Charsets.UTF_8) else raw
+        }
+        if (values.firstOrNull() == null) return
+        val colList = columns.joinToString(",") { quote(it) }
+        val placeholders = columns.joinToString(",") { "?" }
+        runCatching {
+            db.execute("DELETE FROM ${quote(ftsTable)} WHERE rowid = ?", listOf(row.rowId))
+            db.execute(
+                "INSERT INTO ${quote(ftsTable)}(rowid, $colList) VALUES(?, $placeholders)",
+                listOf(row.rowId) + values,
+            )
+        }.onFailure { e -> log.warn("FTS 索引写入失败 {}: {}", ftsTable, e.message) }
     }
 
     /** 归档行:先保留归档行,再对主表执行幂等删除。 */

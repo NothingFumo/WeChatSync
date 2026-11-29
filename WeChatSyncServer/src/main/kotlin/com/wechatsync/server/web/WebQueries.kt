@@ -332,7 +332,169 @@ class WebQueries(private val layout: StorageLayout) {
         return null
     }
 
-    // ---- 联系人 ----
+    // ---- 搜索(FTS5 MATCH) ----
+
+    private data class FtsHit(
+        val rowId: Long,
+        val sessionId: Long,
+        val sortSeq: Long,
+        val messageLocalId: Long,
+    )
+
+    /**
+     * 全文搜索:读取服务器重建的 `message_fts.db`,按 `message_fts_v4_*` MATCH,
+     * JOIN `_aux_*` 取 session/sort_seq/local_id,再回消息库取详情。
+     */
+    fun search(
+        wxid: String,
+        q: String,
+        session: String?,
+        before: Long?,
+        limit: Int,
+        includeRevoked: Boolean,
+    ): MessagePage {
+        if (q.isBlank()) return MessagePage(emptyList(), null)
+        val ftsPath = layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db")
+            ?: return MessagePage(emptyList(), null)
+        val key = keyReader.latest(wxid)?.dbKey ?: return MessagePage(emptyList(), null)
+        val fts = runCatching {
+            SqlcipherDb.open(ftsPath, key, readOnly = true, registerTokenizer = true)
+        }.onFailure { log.warn("打开 FTS 库失败: {}", it.message) }.getOrNull()
+            ?: return MessagePage(emptyList(), null)
+
+        return fts.use { fdb ->
+            val sessionRowId = session?.takeIf { it.isNotBlank() }?.let {
+                (fdb.queryOne("SELECT rowid AS rid FROM name2id WHERE username = ? LIMIT 1", listOf(it))
+                    ?.get("rid") as? Number)?.toLong()
+            }
+
+            val hits = ArrayList<FtsHit>()
+            for (shard in 0..3) {
+                val table = "message_fts_v4_$shard"
+                val aux = "message_fts_v4_aux_$shard"
+                if (!hasTable(fdb, table) || !hasTable(fdb, aux)) continue
+                val sql = buildString {
+                    append("SELECT s.rowid AS rid, a.session_id AS sid, a.sort_seq AS seq, a.message_local_id AS mlid ")
+                    append("FROM ${quote(table)} s JOIN ${quote(aux)} a ON a.rowid = s.rowid ")
+                    append("WHERE ${quote(table)} MATCH ?")
+                    if (sessionRowId != null) append(" AND a.session_id = ?")
+                    if (before != null) append(" AND a.sort_seq < ?")
+                    append(" ORDER BY a.sort_seq DESC LIMIT ?")
+                }
+                val params = mutableListOf<Any?>(q)
+                if (sessionRowId != null) params += sessionRowId
+                if (before != null) params += before
+                params += limit
+                runCatching { fdb.query(sql, params) }
+                    .onFailure { e -> log.warn("搜索分片失败 {}: {}", table, e.message) }
+                    .getOrDefault(emptyList())
+                    .forEach { row ->
+                        val rid = (row["rid"] as? Number)?.toLong() ?: return@forEach
+                        val sid = (row["sid"] as? Number)?.toLong() ?: return@forEach
+                        val seq = (row["seq"] as? Number)?.toLong() ?: 0L
+                        val mlid = (row["mlid"] as? Number)?.toLong() ?: return@forEach
+                        hits += FtsHit(rid, sid, seq, mlid)
+                    }
+            }
+
+            val top = hits.sortedByDescending { it.sortSeq }.take(limit)
+            val sessionNames = HashMap<Long, String>()
+            val sids = top.map { it.sessionId }.distinct()
+            if (sids.isNotEmpty()) {
+                val placeholders = sids.joinToString(",") { "?" }
+                runCatching {
+                    fdb.query(
+                        "SELECT rowid AS rid, username FROM name2id WHERE rowid IN ($placeholders)",
+                        sids,
+                    ).forEach { row ->
+                        val sid = (row["rid"] as? Number)?.toLong() ?: return@forEach
+                        (row["username"] as? String)?.let { sessionNames[sid] = it }
+                    }
+                }
+            }
+
+            val myRowId = myRowId(wxid)
+            val messages = ArrayList<MessageDto>(top.size)
+            for (hit in top) {
+                val username = sessionNames[hit.sessionId] ?: continue
+                val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId) ?: continue
+                messages += msg
+            }
+            val enriched = if (includeRevoked && !session.isNullOrBlank()) {
+                attachRevokeOriginals(wxid, session, messages)
+            } else {
+                messages
+            }
+            MessagePage(enriched, enriched.lastOrNull()?.sortSeq)
+        }
+    }
+
+    private fun findMessageByLocalId(
+        wxid: String,
+        sessionUsername: String,
+        localId: Long,
+        myRowId: Long?,
+    ): MessageDto? {
+        val table = "Msg_${md5Hex(sessionUsername)}"
+        for (dbPath in messageDbFiles(wxid)) {
+            val conn = openDbPath(wxid, dbPath) ?: continue
+            conn.use { c ->
+                if (!hasTable(c, table)) return@use
+                val row = runCatching {
+                    c.queryOne(
+                        "SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, " +
+                            "message_content, WCDB_CT_message_content FROM ${quote(table)} WHERE local_id = ? LIMIT 1",
+                        listOf(localId),
+                    )
+                }.getOrNull()
+                if (row != null) return rowToMessage(row, myRowId, table, c)
+            }
+        }
+        return null
+    }
+
+    /** 为撤回标记行补充归档表原文（与 messages 的 original 模式一致）。 */
+    private fun attachRevokeOriginals(
+        wxid: String,
+        sessionUsername: String,
+        messages: List<MessageDto>,
+    ): List<MessageDto> {
+        val refs = messages.filter { it.isRevoke && it.revokeOfServerId != null }
+        if (refs.isEmpty()) return messages
+        val ids = refs.mapNotNull { it.revokeOfServerId }.distinct()
+        if (ids.isEmpty()) return messages
+        val originals = HashMap<Long, String>()
+        val placeholders = ids.joinToString(",") { "?" }
+        val table = "Msg_${md5Hex(sessionUsername)}"
+        val archive = "_wcs_anti_revoke_archive_$table"
+        for (dbPath in messageDbFiles(wxid)) {
+            val conn = openDbPath(wxid, dbPath) ?: continue
+            conn.use { c ->
+                if (!hasTable(c, archive)) return@use
+                runCatching {
+                    c.query(
+                        "SELECT server_id, local_type, message_content, WCDB_CT_message_content " +
+                            "FROM ${quote(archive)} WHERE server_id IN ($placeholders)",
+                        ids,
+                    ).forEach { row ->
+                        val sid = (row["server_id"] as? Number)?.toLong() ?: return@forEach
+                        originals[sid] = renderOriginal(
+                            (row["local_type"] as? Number)?.toInt() ?: 0,
+                            decodeContent(row["message_content"], row["WCDB_CT_message_content"]),
+                        )
+                    }
+                }
+            }
+        }
+        return messages.map { msg ->
+            if (msg.isRevoke && msg.revokeOfServerId != null) {
+                msg.copy(revokeOriginal = originals[msg.revokeOfServerId])
+            } else {
+                msg
+            }
+        }
+    }
+
 
     fun contacts(wxid: String): List<ContactDto> {
         val db = openDb(wxid, "db_storage/contact/contact.db") ?: return emptyList()

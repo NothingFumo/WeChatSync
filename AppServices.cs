@@ -21,9 +21,9 @@ namespace WeChatSync
         private DatabaseRowCursorStore _rowCursorStore;
         private DatabaseSyncService _databaseSync;
         private AntiRevokeDeployer _antiRevoke;
-        private volatile bool _paused;
+        private readonly SyncGate _gate = new SyncGate();
 
-        public bool IsPaused { get { return _paused; } }
+        public bool IsPaused { get { return _gate.IsPaused; } }
 
         public int PendingCount
         {
@@ -37,18 +37,12 @@ namespace WeChatSync
 
         public void Pause()
         {
-            _paused = true;
-            if (_queue != null) _queue.SetPaused(true);
-            if (_batchQueue != null) _batchQueue.SetPaused(true);
-            if (_databaseSync != null) _databaseSync.SetPaused(true);
+            _gate.Pause();
         }
 
         public void Resume()
         {
-            _paused = false;
-            if (_queue != null) _queue.SetPaused(false);
-            if (_batchQueue != null) _batchQueue.SetPaused(false);
-            if (_databaseSync != null) _databaseSync.SetPaused(false);
+            _gate.Resume();
         }
 
         public AppServices(SyncConfig config)
@@ -61,10 +55,10 @@ namespace WeChatSync
             _uploadClient = new HttpUploadClient(_config.ServerBaseUrl, _config.UploadTimeout, _config.ServerAuthToken, fileTimeout: _config.UploadFileTimeout);
             _checkpoint = new SyncCheckpointStore(_config.CheckpointPath);
             _throttle = new AdaptiveThrottle(_config.ThrottleMinDelay, _config.ThrottleMaxDelay);
-            _queue = new UploadQueue(_uploadClient, _checkpoint, _config.UploadConcurrency, _config.RetryDelay);
+            _queue = new UploadQueue(_uploadClient, _checkpoint, _config.UploadConcurrency, _config.RetryDelay, _gate);
             _queue.Start();
             // 小文件批包通道(大量小文件场景:请求数降三个数量级)
-            _batchQueue = new BatchUploadQueue(_uploadClient, _checkpoint, _config, _throttle);
+            _batchQueue = new BatchUploadQueue(_uploadClient, _checkpoint, _config, _throttle, _gate);
             _batchQueue.Start();
 
             _keyStore = new KeyStore(_config);
@@ -76,7 +70,7 @@ namespace WeChatSync
             _mirror = new FileMirrorService(_config, _checkpoint, _queue, _batchQueue, _throttle);
 
             _rowCursorStore = new DatabaseRowCursorStore(_config.DatabaseRowCursorPath);
-            _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _rowCursorStore);
+            _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _rowCursorStore, _gate);
             _mirror.DatabaseFileChanged += _databaseSync.OnDatabaseFileChanged;
             _databaseSync.Start();
 

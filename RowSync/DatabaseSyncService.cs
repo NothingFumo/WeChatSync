@@ -26,25 +26,21 @@ namespace WeChatSync.RowSync
         private readonly object _syncRoot = new object();
         private readonly HashSet<string> _known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
-        private readonly ManualResetEventSlim _pause = new ManualResetEventSlim(true);
+        private readonly SyncGate _gate;
 
         public int PendingCount { get { return _pending.Count; } }
-
-        public void SetPaused(bool paused)
-        {
-            if (paused) _pause.Reset(); else _pause.Set();
-        }
         private Task _worker;
         private readonly Func<string, string> _keyProvider;
         private SqlcipherConnection _rowConnection;
         private string _rowConnectionAccount;
 
-        public DatabaseSyncService(SyncConfig config, IDatabaseSyncClient client, KeyStore keyStore, DatabaseRowCursorStore cursorStore)
+        public DatabaseSyncService(SyncConfig config, IDatabaseSyncClient client, KeyStore keyStore, DatabaseRowCursorStore cursorStore, SyncGate gate)
         {
             _config = config;
             _client = client;
             _keyStore = keyStore;
             _cursorStore = cursorStore;
+            _gate = gate;
             _keyProvider = wxid =>
             {
                 var key = keyStore.GetKey(wxid);
@@ -136,7 +132,7 @@ namespace WeChatSync.RowSync
 
             foreach (var item in _pending.GetConsumingEnumerable(token))
             {
-                _pause.Wait(token);
+                _gate.Wait(token);
                 try
                 {
                     await ProcessItem(reader, item, token).ConfigureAwait(false);

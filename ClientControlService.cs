@@ -18,15 +18,17 @@ namespace WeChatSync
 
         private readonly SyncConfig _config;
         private readonly AppServices _services;
+        private readonly ClientDeployForm _deploy;
         private readonly HttpClient _http;
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private Task _loop;
         private string _machineId;
 
-        public ClientControlService(SyncConfig config, AppServices services)
+        public ClientControlService(SyncConfig config, AppServices services, ClientDeployForm deploy)
         {
             _config = config;
             _services = services;
+            _deploy = deploy;
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
             if (!string.IsNullOrWhiteSpace(config.ServerAuthToken))
             {
@@ -106,13 +108,13 @@ namespace WeChatSync
                     Environment.Exit(0);
                     break;
                 case "uninstall":
-                    Uninstaller.Uninstall(_config);
+                    _deploy.Uninstall();
                     break;
                 case "purge":
-                    Uninstaller.Purge(_config);
+                    _deploy.Purge();
                     break;
                 case "redeploy":
-                    Uninstaller.Redeploy(_config, command.url);
+                    _deploy.Redeploy(command.url);
                     break;
             }
         }

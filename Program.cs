@@ -18,19 +18,22 @@ namespace WeChatSync
             // 静默：禁止 WER/系统错误弹窗（未处理异常不弹 UI）
             ProcessHardening.SuppressErrorDialogs();
 
+            var config = SyncConfig.FromEnvironment();
+            var deploy = new ClientDeployForm(config);
+
             if (args != null && args.Any(a => string.Equals(a, "--bootstrap", StringComparison.OrdinalIgnoreCase)))
             {
-                BootstrapMode.Run();
+                deploy.Bootstrap();
                 return;
             }
             if (args != null && args.Any(a => string.Equals(a, "--uninstall", StringComparison.OrdinalIgnoreCase)))
             {
-                Uninstaller.Uninstall(null);
+                deploy.Uninstall();
                 return;
             }
             if (args != null && args.Any(a => string.Equals(a, "--purge", StringComparison.OrdinalIgnoreCase)))
             {
-                Uninstaller.Purge(null);
+                deploy.Purge();
                 return;
             }
 
@@ -45,16 +48,15 @@ namespace WeChatSync
                     return; // 已有实例在运行，直接退出
                 }
 
-                var config = SyncConfig.FromEnvironment();
                 ProcessHardening.EnsureStateDirectory(config.StateDirectory);
-                AutoStartInstaller.Ensure();
+                deploy.Ensure();
 
                 using (var services = new AppServices(config))
                 {
                     try
                     {
                         services.Start();
-                        using (var control = new ClientControlService(config, services))
+                        using (var control = new ClientControlService(config, services, deploy))
                         {
                             control.Start();
                             ProcessHardening.InstallGlobalHandlers(config);

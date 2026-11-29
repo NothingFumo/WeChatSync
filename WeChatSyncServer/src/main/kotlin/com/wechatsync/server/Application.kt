@@ -4,6 +4,8 @@ import com.wechatsync.server.api.ClientControlStore
 import com.wechatsync.server.api.DeployTokenStore
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.api.clientRoutes
+import com.wechatsync.server.db.ReplicaStore
+import com.wechatsync.server.web.KeyReader
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.sync.TooLargeBodyException
@@ -56,6 +58,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val log = LoggerFactory.getLogger("WeChatSyncServer")
     val auth = AdminAuth(config)
     val layout = StorageLayout(config.dataDir)
+    val replicaStore = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
     val controlStore = ClientControlStore()
     val deployTokenStore = DeployTokenStore()
     java.nio.file.Files.createDirectories(layout.dataDir.resolve("deploy"))
@@ -157,10 +160,10 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
                     finish()
                 }
             }
-            syncRoutes(auth, config, layout)
+            syncRoutes(auth, config, layout, replicaStore)
         }
         clientRoutes(config.syncToken, controlStore, deployTokenStore, layout.dataDir.resolve("deploy"))
-        webRoutes(auth, config, layout, controlStore, deployTokenStore)
+        webRoutes(auth, config, layout, controlStore, deployTokenStore, replicaStore)
 
         // ---- 网页前端(微信原生样式 SPA)----
         staticResources("/static", "static")

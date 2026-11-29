@@ -3,10 +3,9 @@ package com.wechatsync.server.sync
 import com.wechatsync.server.api.DatabaseChangeResponse
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.config.ServerConfig
-import com.wechatsync.server.db.ReplicaDatabase
+import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.db.SyncedRow
 import com.wechatsync.server.storage.StorageLayout
-import com.wechatsync.server.web.KeyReader
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.header
 import io.ktor.server.request.receive
@@ -41,6 +40,7 @@ import org.slf4j.LoggerFactory
 fun Route.databaseSyncRoutes(
     config: ServerConfig,
     layout: StorageLayout,
+    replicaStore: ReplicaStore,
 ) {
     val log = LoggerFactory.getLogger("DatabaseSyncRoutes")
 
@@ -68,16 +68,15 @@ fun Route.databaseSyncRoutes(
             return@post
         }
 
-        val key = KeyReader(layout).latest(account)?.dbKey
-        if (key.isNullOrBlank()) {
+        val applied = replicaStore.applyBatch(
+            account,
+            body.databaseRelativePath,
+            body.schema,
+            body.rows.map { SyncedRow(it.tableName, it.rowId, it.values.toJdbcMap()) },
+        ) ?: run {
             call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("账号缺少 dbKey，数据库暂不同步"))
             return@post
         }
-        val db = ReplicaDatabase.open(dbPath, key)
-        val applied = db.applyBatch(
-            schemaSqls = body.schema,
-            rows = body.rows.map { SyncedRow(it.tableName, it.rowId, it.values.toJdbcMap()) },
-        )
 
         if (!body.hasMoreRows && (body.rowReadStatus == "error")) {
             log.warn(

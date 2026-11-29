@@ -8,6 +8,7 @@ import com.wechatsync.server.api.DeployTokenStore
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
+import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.storage.StorageLayout
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -49,9 +50,10 @@ fun Route.webRoutes(
     layout: StorageLayout,
     controlStore: ClientControlStore,
     deployTokenStore: DeployTokenStore,
+    replicaStore: ReplicaStore,
 ) {
     val log = LoggerFactory.getLogger("WebRoutes")
-    val queries = WebQueries(layout)
+    val queries = WebQueries(layout, replicaStore)
     val keys = KeyReader(layout)
     val mediaCache = layout.dataDir.resolve("media-cache")
     val mediaDecrypt = MediaDecryptService(mediaCache)

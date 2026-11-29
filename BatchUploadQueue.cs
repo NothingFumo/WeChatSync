@@ -29,6 +29,12 @@ namespace WeChatSync
         private long _currentBytes;
         private DateTime _currentSinceUtc = DateTime.UtcNow;
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
+        private readonly ManualResetEventSlim _pause = new ManualResetEventSlim(true);
+
+        public void SetPaused(bool paused)
+        {
+            if (paused) _pause.Reset(); else _pause.Set();
+        }
         private Task _worker;
 
         public BatchUploadQueue(IBatchUploadClient client, SyncCheckpointStore checkpoint, SyncConfig config, AdaptiveThrottle throttle)
@@ -62,6 +68,7 @@ namespace WeChatSync
             var token = _cancellation.Token;
             while (!token.IsCancellationRequested)
             {
+                _pause.Wait(token);
                 UploadItem item;
                 var took = false;
                 try

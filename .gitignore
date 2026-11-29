@@ -63,3 +63,7 @@ UpgradeLog.htm
 
 ## Kotlin build cache
 **/.kotlin/
+
+## Deploy
+deploy.config
+dist/

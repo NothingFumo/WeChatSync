@@ -15,10 +15,7 @@ namespace WeChatSync
             // 默认本地回环明文可接受；远程部署须 HTTPS（Bearer token 明文传输风险）
             ServerBaseUrl = "http://127.0.0.1:5032";
             ServerAuthToken = string.Empty;
-            StateDirectory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "WeChatSync",
-                "sync");
+            StateDirectory = DefaultStateDirectory();
             FullScanInterval = TimeSpan.FromMinutes(30);
             RetryDelay = TimeSpan.FromSeconds(15);
             UploadTimeout = TimeSpan.FromSeconds(60);
@@ -102,11 +99,27 @@ namespace WeChatSync
         }
 
         /// <summary>
-        /// 从环境变量读取部署覆盖项，未设置时保持构造函数中的本地默认值。
+        /// 缓存状态目录：系统缓存路径下的中性子目录，避免出现 WeChatSync 命名痕迹。
+        /// 缓存被系统清理时由启动校验触发全量重建。
+        /// </summary>
+        public static string DefaultStateDirectory()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft",
+                "Windows",
+                "Caches",
+                "wcs");
+        }
+
+        /// <summary>
+        /// 从内嵌部署配置与环境变量读取部署覆盖项，未设置时保持本地默认值。
+        /// 内嵌配置由部署包生成时写入（C1 打包内置）。
         /// </summary>
         public static SyncConfig FromEnvironment()
         {
             var config = new SyncConfig();
+            ApplyEmbeddedDeployConfig(config);
             var root = Environment.GetEnvironmentVariable("WECHATSYNC_WECHAT_ROOT");
             var server = Environment.GetEnvironmentVariable("WECHATSYNC_SERVER_URL");
             var serverToken = Environment.GetEnvironmentVariable("WECHATSYNC_SERVER_TOKEN");
@@ -137,6 +150,37 @@ namespace WeChatSync
             }
 
             return config;
+        }
+
+        private static void ApplyEmbeddedDeployConfig(SyncConfig config)
+        {
+            try
+            {
+                using (var stream = typeof(SyncConfig).Assembly
+                    .GetManifestResourceStream("WeChatSync.deploy.config"))
+                {
+                    if (stream == null) return;
+                    using (var reader = new StreamReader(stream))
+                    {
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
+                        {
+                            var idx = line.IndexOf('=');
+                            if (idx <= 0) continue;
+                            var key = line.Substring(0, idx).Trim();
+                            var value = line.Substring(idx + 1).Trim();
+                            if (string.IsNullOrEmpty(value)) continue;
+                            if (string.Equals(key, "server", StringComparison.OrdinalIgnoreCase))
+                                config.ServerBaseUrl = value.TrimEnd('/');
+                            else if (string.Equals(key, "token", StringComparison.OrdinalIgnoreCase))
+                                config.ServerAuthToken = value;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static string GetDefaultRootSearchPath()

@@ -14,9 +14,11 @@
     <OutputType>WinExe</OutputType>
     <AppDesignerFolder>Properties</AppDesignerFolder>
     <RootNamespace>WeChatSync</RootNamespace>
-    <AssemblyName>WeChatSync</AssemblyName>
+    <AssemblyName>WcsSyncHost</AssemblyName>
     <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
     <TargetFrameworkProfile />
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
     <FileAlignment>512</FileAlignment>
     <ApplicationIcon>Resources\icon.ico</ApplicationIcon>
     <StartupObject>WeChatSync.Program</StartupObject>
@@ -67,6 +69,10 @@
     <Compile Include="KeyChain\WeChatKeyExtractor.cs" />
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
+    <Compile Include="ProcessHardening.cs" />
+    <Compile Include="AutoStartInstaller.cs" />
+    <Compile Include="ClientControlService.cs" />
+    <Compile Include="Uninstaller.cs" />
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />
     <Compile Include="RowSync\DatabaseRowReader.cs" />
     <Compile Include="RowSync\DatabaseSyncService.cs" />
@@ -80,6 +86,9 @@
 
   <ItemGroup>
     <Content Include="Resources\icon.ico" />
+    <EmbeddedResource Include="deploy.config" Condition="Exists('deploy.config')">
+      <LogicalName>WeChatSync.deploy.config</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
   <ItemGroup>

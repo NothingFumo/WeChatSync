@@ -24,6 +24,12 @@ namespace WeChatSync
         private readonly Dictionary<string, UploadItem> _known = new Dictionary<string, UploadItem>(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly List<Task> _workers = new List<Task>();
+        private readonly ManualResetEventSlim _pause = new ManualResetEventSlim(true);
+
+        public void SetPaused(bool paused)
+        {
+            if (paused) _pause.Reset(); else _pause.Set();
+        }
 
         public UploadQueue(IUploadClient client, SyncCheckpointStore checkpoint, int concurrency, TimeSpan retryDelay)
         {
@@ -71,6 +77,7 @@ namespace WeChatSync
             var token = _cancellation.Token;
             foreach (var item in _pending.GetConsumingEnumerable(token))
             {
+                _pause.Wait(token);
                 var consecutiveFailures = 0;
                 while (!token.IsCancellationRequested)
                 {

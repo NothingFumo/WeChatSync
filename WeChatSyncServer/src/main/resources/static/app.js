@@ -201,7 +201,7 @@ async function renderClients() {
         btn.onclick = () => API.post(`/api/web/clients/${c.machineId}/command`, { name }).catch(() => {});
         return btn;
       };
-      actions.append(action('暂停', 'pause'), action('恢复', 'resume'), action('停止', 'stop'), action('卸载', 'uninstall'));
+      actions.append(action('暂停', 'pause'), action('恢复', 'resume'), action('重新部署', 'redeploy'), action('停止', 'stop'), action('卸载', 'uninstall'));
       item.append(meta, actions);
       list.appendChild(item);
     }

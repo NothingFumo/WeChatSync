@@ -100,20 +100,20 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少指令"))
                 return@post
             }
-            controlStore.enqueue(machineId, command)
+            // redeploy 指令由服务器自动附带一次性安装 URL，网页只需下发指令
+            val effective = if (command.name.equals("redeploy", ignoreCase = true) && command.url.isNullOrBlank()) {
+                val (token, _) = deployTokenStore.issue()
+                ClientCommand(command.name, call.baseUrl() + "/api/deploy/install.ps1?t=" + token)
+            } else {
+                command
+            }
+            controlStore.enqueue(machineId, effective)
             call.respond(OkResponse(true))
         }
 
         post("/deploy/token") {
             val (token, expiresAt) = deployTokenStore.issue()
-            val scheme = call.request.local.scheme
-            val host = call.request.host()
-            val port = call.request.port()
-            val base = if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
-                "$scheme://$host"
-            } else {
-                "$scheme://$host:$port"
-            }
+            val base = call.baseUrl()
             val command = "powershell -NoProfile -ExecutionPolicy Bypass -Command " +
                 "\"iwr '$base/api/deploy/install.ps1?t=$token' -UseBasicParsing | iex\""
             call.respond(DeployCommandResponse(command = command, expiresAt = expiresAt))
@@ -268,3 +268,15 @@ private fun detectImageType(data: ByteArray): ContentType? = when {
 
 @Serializable
 data class WebLoginRequest(val password: String)
+
+/** 由请求推导外部可达基址（默认端口省略）。 */
+private fun io.ktor.server.application.ApplicationCall.baseUrl(): String {
+    val scheme = request.local.scheme
+    val host = request.host()
+    val port = request.port()
+    return if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
+        "$scheme://$host"
+    } else {
+        "$scheme://$host:$port"
+    }
+}

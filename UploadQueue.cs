@@ -24,19 +24,15 @@ namespace WeChatSync
         private readonly Dictionary<string, UploadItem> _known = new Dictionary<string, UploadItem>(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly List<Task> _workers = new List<Task>();
-        private readonly ManualResetEventSlim _pause = new ManualResetEventSlim(true);
+        private readonly SyncGate _gate;
 
-        public void SetPaused(bool paused)
-        {
-            if (paused) _pause.Reset(); else _pause.Set();
-        }
-
-        public UploadQueue(IUploadClient client, SyncCheckpointStore checkpoint, int concurrency, TimeSpan retryDelay)
+        public UploadQueue(IUploadClient client, SyncCheckpointStore checkpoint, int concurrency, TimeSpan retryDelay, SyncGate gate)
         {
             _client = client;
             _checkpoint = checkpoint;
             _concurrency = Math.Max(1, concurrency);
             _retryDelay = retryDelay;
+            _gate = gate;
         }
 
         /// <summary>入队；同账号同相对路径的待处理项被替换为最新状态。</summary>
@@ -77,7 +73,7 @@ namespace WeChatSync
             var token = _cancellation.Token;
             foreach (var item in _pending.GetConsumingEnumerable(token))
             {
-                _pause.Wait(token);
+                _gate.Wait(token);
                 var consecutiveFailures = 0;
                 while (!token.IsCancellationRequested)
                 {

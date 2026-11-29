@@ -160,6 +160,11 @@ namespace WeChatSync.RowSync
 
                 var tableName = ConvertToString(GetValue(tableRow, "name"));
                 if (string.IsNullOrWhiteSpace(tableName)) continue;
+                if (IsFtsDatabase(item.DatabaseRelativePath) && IsFtsShadowTable(tableName))
+                {
+                    // FTS5 索引块(_data/_idx/_docsize/_config)由服务器按内容重建，不同步
+                    continue;
+                }
 
                 var schemaValue = GetValue(tableRow, "sql") as SqlValue;
                 var tableSchemaSql = schemaValue == null || schemaValue.Type == "n" ? null : schemaValue.ToString();
@@ -294,6 +299,27 @@ namespace WeChatSync.RowSync
             long value;
             return TryConvertRowId(GetValue(rows[0], "maxid"), out value) ? value : 0;
         }
+
+        private static bool IsFtsDatabase(string databaseRelativePath)
+        {
+            return (databaseRelativePath ?? string.Empty)
+                .IndexOf("message_fts.db", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsFtsShadowTable(string tableName)
+        {
+            if (string.IsNullOrEmpty(tableName)) return false;
+            foreach (var suffix in FtsShadowSuffixes)
+            {
+                if (tableName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static readonly string[] FtsShadowSuffixes = { "_data", "_idx", "_docsize", "_config" };
 
         private static string QuoteIdentifier(string identifier)
         {

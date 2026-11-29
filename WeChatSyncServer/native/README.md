@@ -75,6 +75,13 @@ sha256sum dist/win-x64/wcs_sqlcipher.dll
 nm -D dist/linux-x64/libwcs_sqlcipher.so | grep -E 'sqlite3_key|wcs_mmfts_register'
 ```
 
+## MMFtsTokenizer 写入模式
+
+厂商 tokenizer 的 `xTokenize` 只接受 QUERY(0x01)/AUX(0x08)：遇到 DOCUMENT(0x04) 直接返回错误
+（微信索引由 WCDB 内部写入，该分词器只服务查询）。服务器需要用同一分词规则**重建索引**，
+因此 `mmfts/mm_fts_tokenizer.cpp` 额外允许 DOCUMENT，分词规则与查询一致
+（CJK 异体字归一 + 字母合并/小写）；PREFIX(0x02) 仍拒绝。
+
 ## 限制
 
 - Linux 产物动态链接系统 `libcrypto.so.3`；部署机需安装 OpenSSL 3。

@@ -243,9 +243,11 @@ static int mm_x_tokenize(Fts5Tokenizer *p_tokenizer, void *p_ctx, int flags, con
   if (n_text < 0) return SQLITE_MISUSE;
   if (n_text > 0 && !p_text) return SQLITE_MISUSE;
   if (!x_token) return SQLITE_MISUSE;
-  // 厂商：flag bit 2 → SQLITE_ERROR；位 0/3 之外一律 MISUSE。
-  if (flags & 4) return SQLITE_ERROR;
-  if ((flags & 9) == 0) return SQLITE_MISUSE;
+  // FTS5 flags：1=QUERY、2=PREFIX、4=DOCUMENT、8=AUX。
+  // 厂商只服务 QUERY/AUX，遇到 PREFIX/DOCUMENT 直接报错；
+  // 服务器需要用同一分词规则重建索引，因此额外允许 DOCUMENT(0x04)。
+  if (flags & 2) return SQLITE_ERROR;
+  if ((flags & 9) == 0 && (flags & 4) == 0) return SQLITE_MISUSE;
 
   const mm_tokenizer *tok = (const mm_tokenizer *)p_tokenizer;
   const uint8_t *bytes = (const uint8_t *)p_text;

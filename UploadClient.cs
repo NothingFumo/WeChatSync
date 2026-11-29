@@ -236,6 +236,8 @@ namespace WeChatSync
                 using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
                 {
                     request.Content = content;
+                    // 服务端从 X-Account 取账号(契约与 files 通道一致),缺失直接 400
+                    request.Headers.Add("X-Account", item.AccountId ?? string.Empty);
                     ApplyAuthHeader(request);
                     using (var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false))
                     {

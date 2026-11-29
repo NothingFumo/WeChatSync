@@ -10,7 +10,7 @@ import java.nio.file.Path
  * ├── server.properties          ← token/密码哈希(私有,勿提交)
  * └── accounts/<wxid>/
  *     ├── mirror/<relpath>       ← 文件镜像:与源 xwechat_files 相对路径逐字节一致
- *     ├── db/<dbrelpath>.sqlite  ← 行级同步重建的明文库
+ *     ├── db/<dbrelpath>.sqlite  ← 行级同步重建的 SQLCipher 加密库（无明文副本）
  *     └── keys/<时间戳>.txt       ← 密钥版本化(追加不覆盖)
  * ```
  */

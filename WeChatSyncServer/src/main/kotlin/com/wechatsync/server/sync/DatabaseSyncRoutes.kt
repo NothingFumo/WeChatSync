@@ -35,7 +35,7 @@ import org.slf4j.LoggerFactory
  * - watermarks:[{tableName, rowId}] 水位回执(幂等推进)
  * - hasMoreRows / changeKind / rowReadStatus / rowReadError:读取状态(记录于日志)
  *
- * 落盘:data/accounts/<wxid>/db/<path>.sqlite(明文重建库)。
+ * 落盘:data/accounts/<wxid>/db/<path>.sqlite(SQLCipher 加密重建库,dbKey 加密,无明文副本)。
  * 响应:{"applied": 实际写入行数, "watermarks": 接收水位数}
  */
 fun Route.databaseSyncRoutes(

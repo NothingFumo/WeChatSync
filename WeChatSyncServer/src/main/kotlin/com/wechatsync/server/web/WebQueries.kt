@@ -417,7 +417,7 @@ class WebQueries(private val layout: StorageLayout) {
             val messages = ArrayList<MessageDto>(top.size)
             for (hit in top) {
                 val username = sessionNames[hit.sessionId] ?: continue
-                val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId) ?: continue
+                val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked) ?: continue
                 messages += msg
             }
             val enriched = if (includeRevoked && !session.isNullOrBlank()) {
@@ -434,6 +434,7 @@ class WebQueries(private val layout: StorageLayout) {
         sessionUsername: String,
         localId: Long,
         myRowId: Long?,
+        includeRevoked: Boolean,
     ): MessageDto? {
         val table = "Msg_${md5Hex(sessionUsername)}"
         for (dbPath in messageDbFiles(wxid)) {
@@ -444,6 +445,22 @@ class WebQueries(private val layout: StorageLayout) {
                     c.queryOne(
                         "SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, " +
                             "message_content, WCDB_CT_message_content FROM ${quote(table)} WHERE local_id = ? LIMIT 1",
+                        listOf(localId),
+                    )
+                }.getOrNull()
+                if (row != null) return rowToMessage(row, myRowId, table, c)
+            }
+        }
+        if (!includeRevoked) return null
+        val archive = "_wcs_anti_revoke_archive_$table"
+        for (dbPath in messageDbFiles(wxid)) {
+            val conn = openDbPath(wxid, dbPath) ?: continue
+            conn.use { c ->
+                if (!hasTable(c, archive)) return@use
+                val row = runCatching {
+                    c.queryOne(
+                        "SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, " +
+                            "message_content, WCDB_CT_message_content FROM ${quote(archive)} WHERE local_id = ? LIMIT 1",
                         listOf(localId),
                     )
                 }.getOrNull()

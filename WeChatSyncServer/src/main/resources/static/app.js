@@ -128,6 +128,10 @@ async function renderAccounts() {
   const back = el('button', 'nav-back', '‹');
   back.onclick = () => { API.token = ''; localStorage.removeItem('wcss_token'); location.hash = '#/login'; };
   nav.appendChild(back);
+  const clientsBtn = el('button', 'nav-back', '客户端');
+  clientsBtn.style.marginLeft = 'auto';
+  clientsBtn.onclick = () => { location.hash = '#/clients'; };
+  nav.appendChild(clientsBtn);
   page.appendChild(nav);
 
   const list = el('div', 'accounts-list');
@@ -143,6 +147,62 @@ async function renderAccounts() {
         `${acc.sessionCount} 个会话${acc.hasKeys ? '' : ' · 未同步密钥'}`));
       item.append(avatar, meta);
       item.onclick = () => { state.wxid = acc.wxid; location.hash = `#/main/${acc.wxid}`; };
+      list.appendChild(item);
+    }
+  } catch (e) {
+    list.appendChild(el('div', 'empty-tip', e.message));
+  }
+  page.appendChild(list);
+  app.replaceChildren(page);
+}
+
+/* ── 客户端与部署 ─────────────────────────── */
+
+async function renderClients() {
+  const app = document.getElementById('app');
+  const page = el('div', 'accounts-page');
+  const nav = el('div', 'nav-bar', '客户端');
+  const back = el('button', 'nav-back', '‹');
+  back.onclick = () => { location.hash = '#/accounts'; };
+  nav.appendChild(back);
+  page.appendChild(nav);
+
+  const deploy = el('div', 'accounts-list');
+  const deployBtn = el('button', 'account-item', '生成安装命令');
+  deployBtn.onclick = async () => {
+    try {
+      const result = await API.post('/api/web/deploy/token');
+      const box = el('div', 'empty-tip', result.command);
+      box.style.userSelect = 'all';
+      const copy = el('button', 'nav-back', '复制');
+      copy.onclick = () => { if (navigator.clipboard) navigator.clipboard.writeText(result.command); };
+      box.appendChild(copy);
+      deploy.replaceChildren(box);
+    } catch (e) {
+      deploy.replaceChildren(el('div', 'empty-tip', e.message));
+    }
+  };
+  deploy.appendChild(deployBtn);
+  page.appendChild(deploy);
+
+  const list = el('div', 'accounts-list');
+  try {
+    const clients = await API.get('/api/web/clients');
+    if (!clients.length) list.appendChild(el('div', 'empty-tip', '暂无客户端心跳'));
+    for (const c of clients) {
+      const item = el('div', 'account-item');
+      const meta = el('div', 'account-meta');
+      meta.appendChild(el('div', 'account-name', c.machineId.slice(0, 8)));
+      meta.appendChild(el('div', 'account-sub',
+        `${c.version} · ${c.paused ? '已暂停' : '运行中'} · 待传 ${c.pending}${c.fatal ? ' · 故障 ' + c.fatal : ''}`));
+      const actions = el('div');
+      const action = (label, name) => {
+        const btn = el('button', 'nav-back', label);
+        btn.onclick = () => API.post(`/api/web/clients/${c.machineId}/command`, { name }).catch(() => {});
+        return btn;
+      };
+      actions.append(action('暂停', 'pause'), action('恢复', 'resume'), action('停止', 'stop'), action('卸载', 'uninstall'));
+      item.append(meta, actions);
       list.appendChild(item);
     }
   } catch (e) {
@@ -540,6 +600,9 @@ function route() {
   } else if (hash.startsWith('#/accounts')) {
     if (!API.token) { location.hash = '#/login'; return; }
     renderAccounts();
+  } else if (hash.startsWith('#/clients')) {
+    if (!API.token) { location.hash = '#/login'; return; }
+    renderClients();
   } else if (hash.startsWith('#/main/')) {
     if (!API.token) { location.hash = '#/login'; return; }
     renderMain();

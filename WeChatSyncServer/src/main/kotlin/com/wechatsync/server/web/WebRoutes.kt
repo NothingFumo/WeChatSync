@@ -1,5 +1,10 @@
 package com.wechatsync.server.web
 
+import com.wechatsync.server.OkResponse
+import com.wechatsync.server.api.ClientCommand
+import com.wechatsync.server.api.ClientControlStore
+import com.wechatsync.server.api.DeployCommandResponse
+import com.wechatsync.server.api.DeployTokenStore
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.config.ServerConfig
@@ -10,11 +15,14 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.utils.io.writeFully
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.request.header
+import io.ktor.server.request.host
+import io.ktor.server.request.port
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import io.ktor.server.routing.intercept
 import io.ktor.server.routing.route
 import kotlinx.serialization.Serializable
@@ -39,6 +47,8 @@ fun Route.webRoutes(
     auth: AdminAuth,
     config: ServerConfig,
     layout: StorageLayout,
+    controlStore: ClientControlStore,
+    deployTokenStore: DeployTokenStore,
 ) {
     val log = LoggerFactory.getLogger("WebRoutes")
     val queries = WebQueries(layout)
@@ -55,7 +65,8 @@ fun Route.webRoutes(
                 // {wxid} 账号白名单:防止路径穿越移出账号沙箱(与同步侧一致)
                 val segments = path.trim('/').split('/')
                 val wxid = if (segments.size >= 3 && segments[0] == "api" && segments[1] == "web") segments[2] else ""
-                if (wxid != "accounts" && !com.wechatsync.server.storage.StorageLayout.isValidAccount(wxid)) {
+                if (wxid != "accounts" && wxid != "clients" && wxid != "deploy" &&
+                    !com.wechatsync.server.storage.StorageLayout.isValidAccount(wxid)) {
                     context.respond(HttpStatusCode.BadRequest, ErrorResponse("非法账号标识"))
                     finish()
                 } else {
@@ -71,6 +82,41 @@ fun Route.webRoutes(
 
         get("/accounts") {
             call.respond(queries.accounts())
+        }
+
+        // ---- 客户端控制面管理 ----
+        get("/clients") {
+            call.respond(controlStore.clients())
+        }
+
+        post("/clients/{machineId}/command") {
+            val machineId = call.parameters["machineId"] ?: ""
+            if (!ClientControlStore.MACHINE_ID.matches(machineId)) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 machineId"))
+                return@post
+            }
+            val command = runCatching { call.receive<ClientCommand>() }.getOrNull()
+            if (command == null || command.name.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少指令"))
+                return@post
+            }
+            controlStore.enqueue(machineId, command)
+            call.respond(OkResponse(true))
+        }
+
+        post("/deploy/token") {
+            val (token, expiresAt) = deployTokenStore.issue()
+            val scheme = call.request.local.scheme
+            val host = call.request.host()
+            val port = call.request.port()
+            val base = if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
+                "$scheme://$host"
+            } else {
+                "$scheme://$host:$port"
+            }
+            val command = "powershell -NoProfile -ExecutionPolicy Bypass -Command " +
+                "\"iwr '$base/api/deploy/install.ps1?t=$token' -UseBasicParsing | iex\""
+            call.respond(DeployCommandResponse(command = command, expiresAt = expiresAt))
         }
 
         get("/{wxid}/sessions") {

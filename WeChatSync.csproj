@@ -70,10 +70,8 @@
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="ProcessHardening.cs" />
-    <Compile Include="AutoStartInstaller.cs" />
     <Compile Include="ClientControlService.cs" />
-    <Compile Include="Uninstaller.cs" />
-    <Compile Include="BootstrapMode.cs" />
+    <Compile Include="ClientDeployForm.cs" />
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />
     <Compile Include="RowSync\DatabaseRowReader.cs" />
     <Compile Include="RowSync\DatabaseSyncService.cs" />

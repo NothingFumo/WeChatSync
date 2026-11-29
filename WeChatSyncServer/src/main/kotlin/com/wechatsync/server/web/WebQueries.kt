@@ -367,6 +367,17 @@ class WebQueries(private val layout: StorageLayout) {
                 (fdb.queryOne("SELECT rowid AS rid FROM name2id WHERE username = ? LIMIT 1", listOf(it))
                     ?.get("rid") as? Number)?.toLong()
             }
+            // _range：会话索引批次范围；end_local_id 为该会话已索引的最大 local_id
+            val maxIndexed = if (sessionRowId != null) {
+                runCatching {
+                    (fdb.queryOne(
+                        "SELECT COALESCE(MAX(end_local_id),0) AS m FROM message_fts_v4_range WHERE session_id = ?",
+                        listOf(sessionRowId),
+                    )?.get("m") as? Number)?.toLong() ?: 0L
+                }.getOrDefault(0L)
+            } else {
+                0L
+            }
 
             val hits = ArrayList<FtsHit>()
             for (shard in 0..3) {
@@ -416,6 +427,7 @@ class WebQueries(private val layout: StorageLayout) {
             val myRowId = myRowId(wxid)
             val messages = ArrayList<MessageDto>(top.size)
             for (hit in top) {
+                if (maxIndexed > 0 && hit.messageLocalId > maxIndexed) continue
                 val username = sessionNames[hit.sessionId] ?: continue
                 val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked) ?: continue
                 messages += msg

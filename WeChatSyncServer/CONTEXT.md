@@ -23,6 +23,7 @@
   重建库自动补 sort_seq 表达式索引,跨库消息 k 路归并分页。
   `message_fts.db` 同步 `_content`/`_aux_*`/`_range`/`_session_delete_info`,服务器用自编 SQLCipher +
   `MMFtsTokenizer` 重建 `message_fts_v4_0..3` 虚拟表;`_data/_idx/_docsize` 索引块不同步。
+  `_session_delete_info` 到达后删除对应区间的虚拟表与 `_aux` 行;`_range.end_local_id` 用于搜索范围过滤。
 - **压缩列**:`WCDB_CT_* != 0` 的列原样存压缩 blob,网页查询时 zstd 解压(`(type<<1)|isBlob`,4=ZSTDNormal+Text)。
 - **密钥版本化(key versioning)**:`POST /api/sync/keys`(明文文本),按 UTC 毫秒时间戳追加存储,不覆盖。
 - **数据库通道(DB channel)**:数据库**仅走行级通道**,加密库文件不进文件镜像(ADR-0002);`message_fts.db` 同样走行级(内容/辅助/删除范围表)。

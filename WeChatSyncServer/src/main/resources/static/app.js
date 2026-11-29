@@ -44,6 +44,8 @@ const state = {
   loadingMessages: false,
   messageBefore: null,
   hasMoreMessages: true,
+  revokeMode: 'marker',
+  searchQuery: '',
 };
 
 const el = (tag, cls, text) => {
@@ -190,9 +192,26 @@ async function renderMain() {
   const chatHeader = el('div', 'nav-bar');
   const chatTitle = el('div', 'chat-title', '微信');
   chatHeader.appendChild(chatTitle);
+  const toolbar = el('div', 'chat-toolbar');
+  const searchInput = el('input', 'chat-search');
+  searchInput.type = 'search';
+  searchInput.placeholder = '搜索聊天记录，回车确认';
+  searchInput.onkeydown = (e) => {
+    if (e.key === 'Enter') { state.searchQuery = searchInput.value.trim(); reloadMessages(); }
+    if (e.key === 'Escape') { searchInput.value = ''; state.searchQuery = ''; reloadMessages(); }
+  };
+  const revokeSelect = el('select', 'revoke-mode');
+  for (const [value, label] of [['marker', '原样'], ['original', '原文+标记'], ['hide', '隐藏撤回']]) {
+    const option = el('option', null, label);
+    option.value = value;
+    revokeSelect.appendChild(option);
+  }
+  revokeSelect.value = state.revokeMode;
+  revokeSelect.onchange = () => { state.revokeMode = revokeSelect.value; reloadMessages(); };
+  toolbar.append(searchInput, revokeSelect);
   const messageList = el('div', 'message-list');
   messageList.appendChild(el('div', 'empty-tip', '选择会话开始查看'));
-  chatPage.append(chatHeader, messageList);
+  chatPage.append(chatHeader, toolbar, messageList);
   page.appendChild(chatPage);
 
   // 移动端头部(内置返回)
@@ -307,6 +326,9 @@ function openSession(username) {
   state.currentSession = session;
   state.messageBefore = null;
   state.hasMoreMessages = true;
+  state.searchQuery = '';
+  const searchBox = document.querySelector('.chat-search');
+  if (searchBox) searchBox.value = '';
 
   const chat = document.getElementById('chat-page');
   chat.classList.remove('hidden-mobile');
@@ -332,20 +354,43 @@ function openSession(username) {
 async function loadMoreMessages(list) {
   if (!state.currentSession || state.loadingMessages) return;
   state.loadingMessages = true;
+  const searching = !!state.searchQuery;
   const q = new URLSearchParams({ session: state.currentSession.username, limit: '50' });
+  if (searching) {
+    q.set('q', state.searchQuery);
+    q.set('includeRevoked', state.revokeMode === 'original' ? 'true' : 'false');
+  } else {
+    q.set('revoke', state.revokeMode);
+  }
   if (state.messageBefore) q.set('before', String(state.messageBefore));
   try {
-    const page = await API.get(`/api/web/${state.wxid}/messages?${q}`);
-    if (!page.messages.length) { state.hasMoreMessages = false; return; }
+    const page = await API.get(`/api/web/${state.wxid}/${searching ? 'search' : 'messages'}?${q}`);
+    const messages = page.messages.filter((m) => !(state.revokeMode === 'hide' && m.isRevoke));
+    if (!messages.length) {
+      state.hasMoreMessages = false;
+      if (!list.childElementCount) {
+        list.appendChild(el('div', 'empty-tip', searching ? '无匹配消息' : '暂无消息'));
+      }
+      return;
+    }
     state.messageBefore = page.nextBefore;
     const frag = document.createDocumentFragment();
-    const scrollTopBefore = list.scrollTop;
     const shouldStick = list.scrollTop < 40;
-    for (const m of page.messages) frag.appendChild(renderMessage(m));
+    for (const m of messages) frag.appendChild(renderMessage(m));
     list.insertBefore(frag, list.firstChild);
     if (shouldStick) list.scrollTop = list.scrollHeight - list.clientHeight;
   } catch (e) { /* 静默 */ }
   finally { state.loadingMessages = false; }
+}
+
+/** 搜索词/撤回模式变化后重载当前会话列表。 */
+function reloadMessages() {
+  const list = document.querySelector('.message-list');
+  if (!list || !state.currentSession) return;
+  state.messageBefore = null;
+  state.hasMoreMessages = true;
+  list.innerHTML = '';
+  loadMoreMessages(list);
 }
 
 function renderMessage(m) {

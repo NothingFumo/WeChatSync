@@ -196,6 +196,20 @@ a { color: #576B95; text-decoration: none; }
   .mobile-chat-header { display: none; }
 }
 
+/* 搜索 / 撤回模式 */
+.chat-toolbar {
+  display: flex; gap: 8px; align-items: center;
+  padding: 8px 12px; background: var(--bg-nav); border-bottom: 1px solid var(--border);
+}
+.chat-search {
+  flex: 1; height: 30px; padding: 0 10px; border: 1px solid var(--border);
+  border-radius: 6px; background: #fff; color: var(--text-primary); font-size: 13px;
+}
+.revoke-mode {
+  height: 30px; border: 1px solid var(--border); border-radius: 6px;
+  background: #fff; color: var(--text-primary); font-size: 13px; padding: 0 6px;
+}
+
 /* 通用 */
 .empty-tip { text-align: center; color: var(--text-hint); font-size: 14px; padding: 40px 16px; }
 .hidden { display: none !important; }

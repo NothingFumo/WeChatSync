@@ -6,6 +6,7 @@ import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.db.ReplicaDatabase
 import com.wechatsync.server.db.SyncedRow
 import com.wechatsync.server.storage.StorageLayout
+import com.wechatsync.server.web.KeyReader
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.header
 import io.ktor.server.request.receive
@@ -65,7 +66,12 @@ fun Route.databaseSyncRoutes(
             return@post
         }
 
-        val db = ReplicaDatabase.open(dbPath)
+        val key = KeyReader(layout).latest(account)?.dbKey
+        if (key.isNullOrBlank()) {
+            call.respond(HttpStatusCode.ServiceUnavailable, ErrorResponse("账号缺少 dbKey，数据库暂不同步"))
+            return@post
+        }
+        val db = ReplicaDatabase.open(dbPath, key)
         val applied = db.applyBatch(
             schemaSqls = body.schema,
             rows = body.rows.map { SyncedRow(it.tableName, it.rowId, it.values.toJdbcMap()) },

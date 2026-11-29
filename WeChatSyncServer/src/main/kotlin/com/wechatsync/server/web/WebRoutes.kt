@@ -87,7 +87,8 @@ fun Route.webRoutes(
             }
             val before = call.request.queryParameters["before"]?.toLongOrNull()
             val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 200)
-            call.respond(queries.messages(wxid, session, before, limit))
+            val revoke = call.request.queryParameters["revoke"]?.takeIf { it in setOf("marker", "original", "hide") } ?: "marker"
+            call.respond(queries.messages(wxid, session, before, limit, revoke))
         }
 
         get("/{wxid}/contacts") {

@@ -53,6 +53,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val log = LoggerFactory.getLogger("WeChatSyncServer")
     val auth = AdminAuth(config)
     val layout = StorageLayout(config.dataDir)
+    com.wechatsync.server.db.LegacyPlaintextCleaner.purge(layout)
 
     install(CallLogging) {
         format { call ->

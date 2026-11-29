@@ -1,12 +1,13 @@
 package com.wechatsync.server.web
 
+import com.github.luben.zstd.ZstdInputStream
+import com.wechatsync.server.db.SqlcipherDb
 import com.wechatsync.server.storage.StorageLayout
-import kotlinx.serialization.Serializable
+import java.io.ByteArrayInputStream
 import java.nio.file.Files
 import java.nio.file.Path
-import java.sql.Connection
-import java.sql.DriverManager
 import java.util.Locale
+import kotlinx.serialization.Serializable
 
 @Serializable
 data class AccountInfo(val wxid: String, val hasKeys: Boolean, val sessionCount: Int)
@@ -61,11 +62,13 @@ data class MomentDto(
 )
 
 /**
- * 网页端数据查询:全部读取行级同步重建的明文 SQLite。
- * 消息表跨 message_*.db.sqlite 聚合,按 sort_seq 全局排序分页。
+ * 网页端数据查询:全部读取服务器端的加密重建库(SQLCipher,dbKey 同微信库)。
+ * 消息表跨 message_*.db.sqlite 聚合,按 sort_seq 全局排序分页;
+ * WCDB 压缩列(`WCDB_CT_* != 0`)在读取时用 zstd 解压。
  */
 class WebQueries(private val layout: StorageLayout) {
     private val log = org.slf4j.LoggerFactory.getLogger("WebQueries")
+    private val keyReader = KeyReader(layout)
 
     fun accounts(): List<AccountInfo> {
         val dir = layout.accountsDir
@@ -92,148 +95,140 @@ class WebQueries(private val layout: StorageLayout) {
     fun sessions(wxid: String): List<SessionDto> {
         val db = openDb(wxid, "db_storage/session/session.db") ?: return emptyList()
         val contactMap = contactDisplayNames(wxid)
-        val result = mutableListOf<SessionDto>()
-        db.use { conn ->
+        return db.use { conn ->
             runCatching {
-                conn.createStatement().use { st ->
-                    st.executeQuery(
-                        """SELECT username, type, unread_count, summary, last_timestamp,
-                                  sort_timestamp, last_msg_type
-                           FROM SessionTable
-                           WHERE is_hidden IS NULL OR is_hidden != 1
-                           ORDER BY COALESCE(sort_timestamp, 0) DESC"""
-                    ).use { rs ->
-                        while (rs.next()) {
-                            val username = rs.getString("username") ?: continue
-                            val c = contactMap[username]
-                            result += SessionDto(
-                                username = username,
-                                displayName = c ?: username,
-                                type = rs.getInt("type"),
-                                summary = rs.getString("summary"),
-                                lastTimestamp = rs.getLong("last_timestamp").takeIf { !rs.wasNull() },
-                                sortTimestamp = rs.getLong("sort_timestamp").takeIf { !rs.wasNull() },
-                                lastMsgType = rs.getInt("last_msg_type").takeIf { !rs.wasNull() },
-                                unreadCount = rs.getInt("unread_count").takeIf { !rs.wasNull() },
-                                avatarMd5 = null,
-                            )
-                        }
-                    }
+                conn.query(
+                    """SELECT username, type, unread_count, summary, last_timestamp,
+                              sort_timestamp, last_msg_type
+                       FROM SessionTable
+                       WHERE is_hidden IS NULL OR is_hidden != 1
+                       ORDER BY COALESCE(sort_timestamp, 0) DESC"""
+                ).mapNotNull { row ->
+                    val username = row["username"] as? String ?: return@mapNotNull null
+                    SessionDto(
+                        username = username,
+                        displayName = contactMap[username] ?: username,
+                        type = (row["type"] as? Number)?.toInt() ?: 0,
+                        summary = row["summary"] as? String,
+                        lastTimestamp = (row["last_timestamp"] as? Number)?.toLong(),
+                        sortTimestamp = (row["sort_timestamp"] as? Number)?.toLong(),
+                        lastMsgType = (row["last_msg_type"] as? Number)?.toInt(),
+                        unreadCount = (row["unread_count"] as? Number)?.toInt(),
+                        avatarMd5 = null,
+                    )
                 }
-            }
+            }.getOrDefault(emptyList())
         }
-        return result
     }
 
     private fun contactDisplayNames(wxid: String): Map<String, String> {
         val db = openDb(wxid, "db_storage/contact/contact.db") ?: return emptyMap()
-        val map = HashMap<String, String>()
-        db.use { conn ->
+        return db.use { conn ->
             runCatching {
-                conn.createStatement().use { st ->
-                    st.executeQuery(
-                        "SELECT username, COALESCE(NULLIF(remark,''), NULLIF(nick_name,''), username) AS name FROM contact"
-                    ).use { rs ->
-                        while (rs.next()) {
-                            val u = rs.getString("username") ?: continue
-                            map[u] = rs.getString("name")
-                        }
-                    }
-                }
-            }
+                conn.query(
+                    "SELECT username, COALESCE(NULLIF(remark,''), NULLIF(nick_name,''), username) AS name FROM contact"
+                ).mapNotNull { row ->
+                    val u = row["username"] as? String ?: return@mapNotNull null
+                    u to (row["name"] as? String ?: u)
+                }.toMap()
+            }.getOrDefault(emptyMap())
         }
-        return map
     }
 
     // ---- 消息(跨库聚合) ----
 
-    fun messages(wxid: String, session: String, before: Long?, limit: Int): MessagePage {
+    /**
+     * @param revokeMode `marker`(默认,客户端原样:原文已删,只显示标记行) /
+     *                   `original`(从归档表取原文并关联) / `hide`(隐藏撤回标记)
+     */
+    fun messages(
+        wxid: String,
+        session: String,
+        before: Long?,
+        limit: Int,
+        revokeMode: String = "marker",
+    ): MessagePage {
         val table = "Msg_${md5Hex(session)}"
         val myRowId = myRowId(wxid)
         val perDb = mutableListOf<List<MessageDto>>()
         val revokeRefs = mutableListOf<Pair<MessageDto, Long>>()
 
         for (dbPath in messageDbFiles(wxid)) {
-            val conn = runCatching { DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}") }.getOrNull()
-                ?: continue
+            val conn = openDbPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 if (!hasTable(c, table)) return@use
                 val sql = buildString {
-                    append("SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, message_content FROM ")
-                    append("\"$table\"")
+                    append("SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, ")
+                    append("message_content, WCDB_CT_message_content FROM ")
+                    append(quote(table))
                     append(" WHERE ")
-                    if (before != null) append("COALESCE(sort_seq, create_time * 1000) < $before") else append("1=1")
-                    append(" ORDER BY COALESCE(sort_seq, create_time * 1000) DESC LIMIT $limit")
+                    if (before != null) append("COALESCE(sort_seq, create_time * 1000) < ?") else append("1=1")
+                    append(" ORDER BY COALESCE(sort_seq, create_time * 1000) DESC LIMIT ?")
                 }
-                val dbRows = mutableListOf<MessageDto>()
-                try {
-                    c.createStatement().use { st ->
-                        st.executeQuery(sql).use { rs ->
-                            while (rs.next()) {
-                                val dto = rowToMessage(rs, myRowId, table, c)
-                                if (dto != null) {
-                                    if (dto.isRevoke && dto.revokeOfServerId != null) {
-                                        revokeRefs += dto to dto.revokeOfServerId
-                                    }
-                                    dbRows += dto
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Throwable) {
-                    log.warn("消息查询失败 {}: {} SQL={}", table, e.message, sql)
+                val params = if (before != null) listOf(before, limit) else listOf(limit)
+                val dbRows = runCatching {
+                    c.query(sql, params).mapNotNull { row -> rowToMessage(row, myRowId, table, c) }
+                }.onFailure { e -> log.warn("消息查询失败 {}: {}", table, e.message) }.getOrDefault(emptyList())
+                for (dto in dbRows) {
+                    if (dto.isRevoke && dto.revokeOfServerId != null) revokeRefs += dto to dto.revokeOfServerId
                 }
-                perDb += dbRows
+                perDb += dbRows.filter { revokeMode != "hide" || !it.isRevoke }
             }
         }
 
-        // k 路归并:每库结果已按 sort_seq 降序(表达式索引),取前 limit
         val page = kWayMerge(perDb, limit)
         val nextBefore = page.lastOrNull()?.sortSeq
+        if (revokeMode != "original" || revokeRefs.isEmpty()) {
+            return MessagePage(page.map { if (it.isRevoke) it.copy(revokeOriginal = null) else it }, nextBefore)
+        }
 
-        // 撤回关联:revokeOfServerId → 原消息行内容(触发器保留行)
+        // 原文关联:归档表按 server_id 取撤回前原文
         val originals = HashMap<Long, String>()
-        if (revokeRefs.isNotEmpty()) {
-            val ids = revokeRefs.map { it.second }.distinct()
-            for (dbPath in messageDbFiles(wxid)) {
-                val conn = runCatching { DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}") }.getOrNull()
-                    ?: continue
-                conn.use { c ->
-                    if (!hasTable(c, table)) return@use
-                    runCatching {
-                        val placeholders = ids.joinToString(",")
-                        c.createStatement().use { st ->
-                            st.executeQuery(
-                                "SELECT server_id, local_type, message_content FROM \"$table\" WHERE server_id IN ($placeholders)"
-                            ).use { rs ->
-                                while (rs.next()) {
-                                    originals[rs.getLong("server_id")] =
-                                        renderOriginal(rs.getInt("local_type"), rs.getString("message_content"))
-                                }
-                            }
-                        }
+        val ids = revokeRefs.map { it.second }.distinct()
+        for (dbPath in messageDbFiles(wxid)) {
+            val conn = openDbPath(wxid, dbPath) ?: continue
+            conn.use { c ->
+                val archive = "_wcs_anti_revoke_archive_$table"
+                if (!hasTable(c, archive)) return@use
+                runCatching {
+                    val placeholders = ids.joinToString(",") { "?" }
+                    c.query(
+                        "SELECT server_id, local_type, message_content, WCDB_CT_message_content " +
+                            "FROM ${quote(archive)} WHERE server_id IN ($placeholders)",
+                        ids,
+                    ).forEach { row ->
+                        val sid = (row["server_id"] as? Number)?.toLong() ?: return@forEach
+                        originals[sid] = renderOriginal(
+                            (row["local_type"] as? Number)?.toInt() ?: 0,
+                            decodeContent(row["message_content"], row["WCDB_CT_message_content"]),
+                        )
                     }
                 }
             }
         }
-        val enriched = page.map { msg ->
-            if (msg.isRevoke && msg.revokeOfServerId != null) msg.copy(revokeOriginal = originals[msg.revokeOfServerId])
-            else msg
-        }
-        return MessagePage(enriched, nextBefore)
+        return MessagePage(
+            page.map { msg ->
+                if (msg.isRevoke && msg.revokeOfServerId != null) {
+                    msg.copy(revokeOriginal = originals[msg.revokeOfServerId])
+                } else {
+                    msg
+                }
+            },
+            nextBefore,
+        )
     }
 
     private fun rowToMessage(
-        rs: java.sql.ResultSet,
+        row: Map<String, Any?>,
         myRowId: Long?,
         table: String,
-        conn: Connection,
+        conn: SqlcipherDb,
     ): MessageDto? {
-        val localType = rs.getInt("local_type")
-        val content = rs.getString("message_content")
-        val createTime = rs.getLong("create_time")
-        val sortSeq = rs.getLong("sort_seq").takeIf { it > 0 } ?: (createTime * 1000)
-        val senderRowId = rs.getLong("real_sender_id").takeIf { !rs.wasNull() }
+        val localType = (row["local_type"] as? Number)?.toInt() ?: 0
+        val content = decodeContent(row["message_content"], row["WCDB_CT_message_content"])
+        val createTime = (row["create_time"] as? Number)?.toLong() ?: 0L
+        val sortSeq = (row["sort_seq"] as? Number)?.toLong()?.takeIf { it > 0 } ?: (createTime * 1000)
+        val senderRowId = (row["real_sender_id"] as? Number)?.toLong()
         val sender = senderRowId?.let { userNameById(conn, it) }
         val isSend = senderRowId != null && senderRowId == myRowId
 
@@ -242,8 +237,8 @@ class WebQueries(private val layout: StorageLayout) {
         val revokeServerId = if (isRevoke && content != null) XmlParse.revokeServerId(content) else null
 
         return MessageDto(
-            localId = rs.getLong("local_id"),
-            serverId = rs.getLong("server_id").takeIf { !rs.wasNull() },
+            localId = (row["local_id"] as? Number)?.toLong() ?: 0L,
+            serverId = (row["server_id"] as? Number)?.toLong(),
             localType = localType,
             createTime = createTime,
             sortSeq = sortSeq,
@@ -269,7 +264,10 @@ class WebQueries(private val layout: StorageLayout) {
                 val idx = cursor[i]
                 if (idx >= lists[i].size) continue
                 val seq = lists[i][idx].sortSeq
-                if (seq > bestSeq) { bestSeq = seq; best = i }
+                if (seq > bestSeq) {
+                    bestSeq = seq
+                    best = i
+                }
             }
             if (best < 0) break
             result.add(lists[best][cursor[best]])
@@ -292,30 +290,43 @@ class WebQueries(private val layout: StorageLayout) {
         }
     }
 
-    private fun userNameById(conn: Connection, rowId: Long): String? {
+    /**
+     * 解压 WCDB 列级压缩:
+     * `WCDB_CT_* = (compressedType << 1) | (isBlob ? 1 : 0)`;
+     * compressedType 0=未压缩、2=ZSTDNormal;1=ZSTDDict(暂不支持,返回 null)。
+     */
+    private fun decodeContent(value: Any?, ctValue: Any?): String? {
+        val bytes = when (value) {
+            null -> return null
+            is ByteArray -> value
+            is String -> return value
+            else -> return value.toString()
+        }
+        val ct = (ctValue as? Number)?.toInt() ?: 0
+        if (ct == 0) return bytes.toString(Charsets.UTF_8)
+        val compressedType = ct shr 1
+        if (compressedType != 2) return null
         return runCatching {
-            conn.createStatement().use { st ->
-                st.executeQuery("SELECT user_name FROM Name2Id WHERE rowid = $rowId").use { rs ->
-                    if (rs.next()) rs.getString(1) else null
-                }
-            }
-        }.getOrNull()
+            ZstdInputStream(ByteArrayInputStream(bytes)).use { it.readBytes().toString(Charsets.UTF_8) }
+        }.onFailure { e -> log.warn("zstd 解压失败: {}", e.message) }.getOrNull()
     }
+
+    private fun userNameById(conn: SqlcipherDb, rowId: Long): String? =
+        runCatching {
+            conn.queryOne("SELECT user_name FROM Name2Id WHERE rowid = ?", listOf(rowId))?.get("user_name") as? String
+        }.getOrNull()
 
     /** 我的 wxid 在消息库 Name2Id 中的 rowid(判断 isSend) */
     private fun myRowId(wxid: String): Long? {
         val myWxid = cleanWxid(wxid) ?: return null
         for (dbPath in messageDbFiles(wxid)) {
-            val conn = runCatching { DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}") }.getOrNull()
-                ?: continue
+            val conn = openDbPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 val found = runCatching {
-                    c.prepareStatement("SELECT rowid FROM Name2Id WHERE user_name = ? LIMIT 1").use { ps ->
-                        ps.setString(1, myWxid)
-                        ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
-                    }
+                    c.queryOne("SELECT rowid AS rid FROM Name2Id WHERE user_name = ? LIMIT 1", listOf(myWxid))
+                        ?.get("rid") as? Number
                 }.getOrNull()
-                if (found != null) return found
+                if (found != null) return found.toLong()
             }
         }
         return null
@@ -325,64 +336,51 @@ class WebQueries(private val layout: StorageLayout) {
 
     fun contacts(wxid: String): List<ContactDto> {
         val db = openDb(wxid, "db_storage/contact/contact.db") ?: return emptyList()
-        val result = mutableListOf<ContactDto>()
-        db.use { conn ->
-            try {
-                conn.createStatement().use { st ->
-                    st.executeQuery(
-                        """SELECT username, local_type, remark, nick_name, head_img_md5
-                           FROM contact
-                           WHERE username IS NOT NULL AND (delete_flag IS NULL OR delete_flag = 0)
-                           ORDER BY COALESCE(NULLIF(remark,''), nick_name, username) COLLATE NOCASE"""
-                    ).use { rs ->
-                        while (rs.next()) {
-                            val username = rs.getString("username") ?: continue
-                            val remark = rs.getString("remark")
-                            val nick = rs.getString("nick_name")
-                            result += ContactDto(
-                                username = username,
-                                displayName = remark?.takeIf { it.isNotBlank() } ?: nick ?: username,
-                                localType = rs.getInt("local_type").takeIf { !rs.wasNull() },
-                                avatarMd5 = rs.getString("head_img_md5"),
-                            )
-                        }
-                    }
+        return db.use { conn ->
+            runCatching {
+                conn.query(
+                    """SELECT username, local_type, remark, nick_name, head_img_md5
+                       FROM contact
+                       WHERE username IS NOT NULL AND (delete_flag IS NULL OR delete_flag = 0)
+                       ORDER BY COALESCE(NULLIF(remark,''), nick_name, username) COLLATE NOCASE"""
+                ).mapNotNull { row ->
+                    val username = row["username"] as? String ?: return@mapNotNull null
+                    val remark = row["remark"] as? String
+                    val nick = row["nick_name"] as? String
+                    ContactDto(
+                        username = username,
+                        displayName = remark?.takeIf { it.isNotBlank() } ?: nick ?: username,
+                        localType = (row["local_type"] as? Number)?.toInt(),
+                        avatarMd5 = row["head_img_md5"] as? String,
+                    )
                 }
-            } catch (e: Throwable) {
-                log.warn("联系人查询失败: {}", e.message)
-            }
+            }.onFailure { e -> log.warn("联系人查询失败: {}", e.message) }.getOrDefault(emptyList())
         }
-        return result
     }
 
     // ---- 朋友圈 ----
 
     fun moments(wxid: String, before: Long?, limit: Int): List<MomentDto> {
         val db = openDb(wxid, "db_storage/sns/sns.db") ?: return emptyList()
-        val result = mutableListOf<MomentDto>()
-        db.use { conn ->
+        return db.use { conn ->
             runCatching {
                 val sql = buildString {
                     append("SELECT tid, user_name, content FROM SnsTimeLine")
-                    if (before != null) append(" WHERE tid < $before")
-                    append(" ORDER BY tid DESC LIMIT $limit")
+                    if (before != null) append(" WHERE tid < ?")
+                    append(" ORDER BY tid DESC LIMIT ?")
                 }
-                conn.createStatement().use { st ->
-                    st.executeQuery(sql).use { rs ->
-                        while (rs.next()) {
-                            val content = rs.getString("content")
-                            result += MomentDto(
-                                tid = rs.getLong("tid"),
-                                userName = rs.getString("user_name"),
-                                text = content?.let { XmlParse.momentText(it) },
-                                urls = content?.let { XmlParse.momentUrls(it) } ?: emptyList(),
-                            )
-                        }
-                    }
+                val params = if (before != null) listOf(before, limit) else listOf(limit)
+                conn.query(sql, params).mapNotNull { row ->
+                    val content = row["content"] as? String
+                    MomentDto(
+                        tid = (row["tid"] as? Number)?.toLong() ?: 0L,
+                        userName = row["user_name"] as? String ?: "",
+                        text = content?.let { XmlParse.momentText(it) },
+                        urls = content?.let { XmlParse.momentUrls(it) } ?: emptyList(),
+                    )
                 }
-            }
+            }.getOrDefault(emptyList())
         }
-        return result
     }
 
     // ---- 媒体定位 ----
@@ -400,7 +398,6 @@ class WebQueries(private val layout: StorageLayout) {
         }
         candidates.add(base.resolve("Img/$md5.dat"))
         for (p in candidates) if (Files.isRegularFile(p)) return p
-        // 目录扫描兜底(按 md5 文件名)
         return scanForDat(base, md5)
     }
 
@@ -423,7 +420,6 @@ class WebQueries(private val layout: StorageLayout) {
         val base = layout.mirrorDir(wxid).resolve("temp/head_image")
         val exact = base.resolve(md5)
         if (Files.isRegularFile(exact)) return exact
-        // 部分头像带扩展名
         for (ext in listOf(".jpg", ".png", ".jpeg")) {
             val p = base.resolve("$md5$ext")
             if (Files.isRegularFile(p)) return p
@@ -444,11 +440,16 @@ class WebQueries(private val layout: StorageLayout) {
 
     // ---- 基础设施 ----
 
-    private fun openDb(wxid: String, relPath: String): Connection? {
+    private fun openDb(wxid: String, relPath: String): SqlcipherDb? {
         val path = layout.resolveDbTarget(wxid, relPath) ?: return null
+        return openDbPath(wxid, path)
+    }
+
+    private fun openDbPath(wxid: String, path: Path): SqlcipherDb? {
         if (!Files.isRegularFile(path)) return null
-        return runCatching { DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}") }
-            .onFailure { println("OPENDB ERROR for $relPath: $it") }
+        val key = keyReader.latest(wxid)?.dbKey ?: return null
+        return runCatching { SqlcipherDb.open(path, key, readOnly = true) }
+            .onFailure { log.warn("打开加密库失败 {}: {}", path.fileName, it.message) }
             .getOrNull()
     }
 
@@ -463,15 +464,13 @@ class WebQueries(private val layout: StorageLayout) {
         }.getOrDefault(emptyList())
     }
 
-    private fun hasTable(conn: Connection, table: String): Boolean {
-        return runCatching {
-            conn.createStatement().use { st ->
-                st.executeQuery(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='$table'"
-                ).use { rs -> rs.next() }
-            }
+    private fun hasTable(conn: SqlcipherDb, table: String): Boolean =
+        runCatching {
+            conn.queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
         }.getOrDefault(false)
-    }
+
+    private fun quote(identifier: String): String =
+        "\"" + identifier.replace("\"", "\"\"") + "\""
 
     /** wxid_xxx_203d → wxid_xxx(去掉 4 位随机后缀) */
     private fun cleanWxid(accountId: String): String? {

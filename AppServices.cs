@@ -21,6 +21,35 @@ namespace WeChatSync
         private DatabaseRowCursorStore _rowCursorStore;
         private DatabaseSyncService _databaseSync;
         private AntiRevokeDeployer _antiRevoke;
+        private volatile bool _paused;
+
+        public bool IsPaused { get { return _paused; } }
+
+        public int PendingCount
+        {
+            get
+            {
+                return (_queue == null ? 0 : _queue.PendingCount)
+                     + (_batchQueue == null ? 0 : _batchQueue.PendingCount)
+                     + (_databaseSync == null ? 0 : _databaseSync.PendingCount);
+            }
+        }
+
+        public void Pause()
+        {
+            _paused = true;
+            if (_queue != null) _queue.SetPaused(true);
+            if (_batchQueue != null) _batchQueue.SetPaused(true);
+            if (_databaseSync != null) _databaseSync.SetPaused(true);
+        }
+
+        public void Resume()
+        {
+            _paused = false;
+            if (_queue != null) _queue.SetPaused(false);
+            if (_batchQueue != null) _batchQueue.SetPaused(false);
+            if (_databaseSync != null) _databaseSync.SetPaused(false);
+        }
 
         public AppServices(SyncConfig config)
         {

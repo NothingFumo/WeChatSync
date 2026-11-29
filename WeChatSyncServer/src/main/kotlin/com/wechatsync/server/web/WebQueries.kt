@@ -1,7 +1,8 @@
 package com.wechatsync.server.web
 
 import com.github.luben.zstd.ZstdInputStream
-import com.wechatsync.server.db.SqlcipherDb
+import com.wechatsync.server.db.ReplicaHandle
+import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.storage.StorageLayout
 import java.io.ByteArrayInputStream
 import java.nio.file.Files
@@ -66,7 +67,7 @@ data class MomentDto(
  * 消息表跨 message_*.db.sqlite 聚合,按 sort_seq 全局排序分页;
  * WCDB 压缩列(`WCDB_CT_* != 0`)在读取时用 zstd 解压。
  */
-class WebQueries(private val layout: StorageLayout) {
+class WebQueries(private val layout: StorageLayout, private val replicaStore: ReplicaStore) {
     private val log = org.slf4j.LoggerFactory.getLogger("WebQueries")
     private val keyReader = KeyReader(layout)
 
@@ -93,7 +94,7 @@ class WebQueries(private val layout: StorageLayout) {
     // ---- 会话 ----
 
     fun sessions(wxid: String): List<SessionDto> {
-        val db = openDb(wxid, "db_storage/session/session.db") ?: return emptyList()
+        val db = replicaStore.openRead(wxid, "db_storage/session/session.db") ?: return emptyList()
         val contactMap = contactDisplayNames(wxid)
         return db.use { conn ->
             runCatching {
@@ -122,7 +123,7 @@ class WebQueries(private val layout: StorageLayout) {
     }
 
     private fun contactDisplayNames(wxid: String): Map<String, String> {
-        val db = openDb(wxid, "db_storage/contact/contact.db") ?: return emptyMap()
+        val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db") ?: return emptyMap()
         return db.use { conn ->
             runCatching {
                 conn.query(
@@ -153,10 +154,10 @@ class WebQueries(private val layout: StorageLayout) {
         val perDb = mutableListOf<List<MessageDto>>()
         val revokeRefs = mutableListOf<Pair<MessageDto, Long>>()
 
-        for (dbPath in messageDbFiles(wxid)) {
-            val conn = openDbPath(wxid, dbPath) ?: continue
+        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+            val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
-                if (!hasTable(c, table)) return@use
+                if (!c.hasTable(table)) return@use
                 val sql = buildString {
                     append("SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, ")
                     append("message_content, WCDB_CT_message_content FROM ")
@@ -185,11 +186,11 @@ class WebQueries(private val layout: StorageLayout) {
         // 原文关联:归档表按 server_id 取撤回前原文
         val originals = HashMap<Long, String>()
         val ids = revokeRefs.map { it.second }.distinct()
-        for (dbPath in messageDbFiles(wxid)) {
-            val conn = openDbPath(wxid, dbPath) ?: continue
+        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+            val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 val archive = "_wcs_anti_revoke_archive_$table"
-                if (!hasTable(c, archive)) return@use
+                if (!c.hasTable(archive)) return@use
                 runCatching {
                     val placeholders = ids.joinToString(",") { "?" }
                     c.query(
@@ -222,7 +223,7 @@ class WebQueries(private val layout: StorageLayout) {
         row: Map<String, Any?>,
         myRowId: Long?,
         table: String,
-        conn: SqlcipherDb,
+        conn: ReplicaHandle,
     ): MessageDto? {
         val localType = (row["local_type"] as? Number)?.toInt() ?: 0
         val content = decodeContent(row["message_content"], row["WCDB_CT_message_content"])
@@ -311,7 +312,7 @@ class WebQueries(private val layout: StorageLayout) {
         }.onFailure { e -> log.warn("zstd 解压失败: {}", e.message) }.getOrNull()
     }
 
-    private fun userNameById(conn: SqlcipherDb, rowId: Long): String? =
+    private fun userNameById(conn: ReplicaHandle, rowId: Long): String? =
         runCatching {
             conn.queryOne("SELECT user_name FROM Name2Id WHERE rowid = ?", listOf(rowId))?.get("user_name") as? String
         }.getOrNull()
@@ -319,8 +320,8 @@ class WebQueries(private val layout: StorageLayout) {
     /** 我的 wxid 在消息库 Name2Id 中的 rowid(判断 isSend) */
     private fun myRowId(wxid: String): Long? {
         val myWxid = cleanWxid(wxid) ?: return null
-        for (dbPath in messageDbFiles(wxid)) {
-            val conn = openDbPath(wxid, dbPath) ?: continue
+        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+            val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 val found = runCatching {
                     c.queryOne("SELECT rowid AS rid FROM Name2Id WHERE user_name = ? LIMIT 1", listOf(myWxid))
@@ -354,12 +355,7 @@ class WebQueries(private val layout: StorageLayout) {
         includeRevoked: Boolean,
     ): MessagePage {
         if (q.isBlank()) return MessagePage(emptyList(), null)
-        val ftsPath = layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db")
-            ?: return MessagePage(emptyList(), null)
-        val key = keyReader.latest(wxid)?.dbKey ?: return MessagePage(emptyList(), null)
-        val fts = runCatching {
-            SqlcipherDb.open(ftsPath, key, readOnly = true, registerTokenizer = true)
-        }.onFailure { log.warn("打开 FTS 库失败: {}", it.message) }.getOrNull()
+        val fts = replicaStore.openRead(wxid, "db_storage/message/message_fts.db")
             ?: return MessagePage(emptyList(), null)
 
         return fts.use { fdb ->
@@ -383,7 +379,7 @@ class WebQueries(private val layout: StorageLayout) {
             for (shard in 0..3) {
                 val table = "message_fts_v4_$shard"
                 val aux = "message_fts_v4_aux_$shard"
-                if (!hasTable(fdb, table) || !hasTable(fdb, aux)) continue
+                if (!fdb.hasTable(table) || !fdb.hasTable(aux)) continue
                 val sql = buildString {
                     append("SELECT s.rowid AS rid, a.session_id AS sid, a.sort_seq AS seq, a.message_local_id AS mlid ")
                     append("FROM ${quote(table)} s JOIN ${quote(aux)} a ON a.rowid = s.rowid ")
@@ -449,10 +445,10 @@ class WebQueries(private val layout: StorageLayout) {
         includeRevoked: Boolean,
     ): MessageDto? {
         val table = "Msg_${md5Hex(sessionUsername)}"
-        for (dbPath in messageDbFiles(wxid)) {
-            val conn = openDbPath(wxid, dbPath) ?: continue
+        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+            val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
-                if (!hasTable(c, table)) return@use
+                if (!c.hasTable(table)) return@use
                 val row = runCatching {
                     c.queryOne(
                         "SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, " +
@@ -465,10 +461,10 @@ class WebQueries(private val layout: StorageLayout) {
         }
         if (!includeRevoked) return null
         val archive = "_wcs_anti_revoke_archive_$table"
-        for (dbPath in messageDbFiles(wxid)) {
-            val conn = openDbPath(wxid, dbPath) ?: continue
+        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+            val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
-                if (!hasTable(c, archive)) return@use
+                if (!c.hasTable(archive)) return@use
                 val row = runCatching {
                     c.queryOne(
                         "SELECT local_id, server_id, local_type, create_time, sort_seq, real_sender_id, " +
@@ -496,10 +492,10 @@ class WebQueries(private val layout: StorageLayout) {
         val placeholders = ids.joinToString(",") { "?" }
         val table = "Msg_${md5Hex(sessionUsername)}"
         val archive = "_wcs_anti_revoke_archive_$table"
-        for (dbPath in messageDbFiles(wxid)) {
-            val conn = openDbPath(wxid, dbPath) ?: continue
+        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+            val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
-                if (!hasTable(c, archive)) return@use
+                if (!c.hasTable(archive)) return@use
                 runCatching {
                     c.query(
                         "SELECT server_id, local_type, message_content, WCDB_CT_message_content " +
@@ -526,7 +522,7 @@ class WebQueries(private val layout: StorageLayout) {
 
 
     fun contacts(wxid: String): List<ContactDto> {
-        val db = openDb(wxid, "db_storage/contact/contact.db") ?: return emptyList()
+        val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db") ?: return emptyList()
         return db.use { conn ->
             runCatching {
                 conn.query(
@@ -552,7 +548,7 @@ class WebQueries(private val layout: StorageLayout) {
     // ---- 朋友圈 ----
 
     fun moments(wxid: String, before: Long?, limit: Int): List<MomentDto> {
-        val db = openDb(wxid, "db_storage/sns/sns.db") ?: return emptyList()
+        val db = replicaStore.openRead(wxid, "db_storage/sns/sns.db") ?: return emptyList()
         return db.use { conn ->
             runCatching {
                 val sql = buildString {
@@ -630,35 +626,6 @@ class WebQueries(private val layout: StorageLayout) {
     }
 
     // ---- 基础设施 ----
-
-    private fun openDb(wxid: String, relPath: String): SqlcipherDb? {
-        val path = layout.resolveDbTarget(wxid, relPath) ?: return null
-        return openDbPath(wxid, path)
-    }
-
-    private fun openDbPath(wxid: String, path: Path): SqlcipherDb? {
-        if (!Files.isRegularFile(path)) return null
-        val key = keyReader.latest(wxid)?.dbKey ?: return null
-        return runCatching { SqlcipherDb.open(path, key, readOnly = true) }
-            .onFailure { log.warn("打开加密库失败 {}: {}", path.fileName, it.message) }
-            .getOrNull()
-    }
-
-    private fun messageDbFiles(wxid: String): List<Path> {
-        val dir = layout.dbDir(wxid).resolve("db_storage/message")
-        if (!Files.isDirectory(dir)) return emptyList()
-        return runCatching {
-            Files.list(dir).use { s ->
-                s.filter { it.fileName.toString().startsWith("message_") && it.fileName.toString().endsWith(".sqlite") }
-                    .sorted().toList()
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun hasTable(conn: SqlcipherDb, table: String): Boolean =
-        runCatching {
-            conn.queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
-        }.getOrDefault(false)
 
     private fun quote(identifier: String): String =
         "\"" + identifier.replace("\"", "\"\"") + "\""

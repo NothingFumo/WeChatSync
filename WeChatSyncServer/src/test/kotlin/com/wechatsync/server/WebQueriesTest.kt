@@ -3,6 +3,8 @@ package com.wechatsync.server
 import com.wechatsync.server.db.ReplicaDatabase
 import com.wechatsync.server.db.SyncedRow
 import com.wechatsync.server.storage.StorageLayout
+import com.wechatsync.server.db.ReplicaStore
+import com.wechatsync.server.web.KeyReader
 import com.wechatsync.server.web.WebQueries
 import java.nio.file.Files
 import kotlin.test.Test
@@ -67,7 +69,7 @@ class WebQueriesTest {
     @Test
     fun queriesReturnSeededData() {
         val layout = seed()
-        val q = WebQueries(layout)
+        val q = WebQueries(layout, ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey })
 
         val contacts = q.contacts(wxid)
         assertEquals("测试好友", contacts.firstOrNull()?.displayName)

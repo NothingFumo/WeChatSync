@@ -3,6 +3,8 @@ package com.wechatsync.server
 import com.wechatsync.server.db.ReplicaDatabase
 import com.wechatsync.server.db.SyncedRow
 import com.wechatsync.server.storage.StorageLayout
+import com.wechatsync.server.db.ReplicaStore
+import com.wechatsync.server.web.KeyReader
 import com.wechatsync.server.web.WebQueries
 import java.nio.file.Files
 import kotlin.test.Test
@@ -64,7 +66,7 @@ class FtsSearchTest {
     @Test
     fun `搜索命中并回查消息详情`() {
         val layout = seed()
-        val page = WebQueries(layout).search(wxid, "hello", friend, null, 10, false)
+        val page = WebQueries(layout, ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }).search(wxid, "hello", friend, null, 10, false)
         assertEquals(1, page.messages.size)
         assertEquals("hi", page.messages[0].content)
         assertEquals(9001L, page.messages[0].serverId)

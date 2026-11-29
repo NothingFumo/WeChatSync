@@ -81,7 +81,7 @@ class ReplicaDatabase private constructor(
     private fun ensureSortSeqIndexes(db: SqlcipherDb) {
         val tables = runCatching {
             db.query(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name != '_sync_meta'"
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name != '_sync_meta' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'"
             ).mapNotNull { it["name"] as? String }
         }.getOrDefault(emptyList())
         for (table in tables) {
@@ -174,7 +174,42 @@ class ReplicaDatabase private constructor(
         if (isFts && row.tableName.endsWith("_content", ignoreCase = true)) {
             indexFtsRow(db, row)
         }
+        if (isFts && row.tableName.endsWith("_session_delete_info", ignoreCase = true)) {
+            applyFtsDeletion(db, values)
+        }
     }
+
+    /**
+     * `_session_delete_info(session_id,start_local_id,end_local_id,db_time_stamp)`：
+     * 微信删除会话内某区间的消息后，服务器同步删除对应 FTS 文档（虚拟表 + `_aux`，`_content` 由 FTS5 维护）。
+     */
+    private fun applyFtsDeletion(db: SqlcipherDb, values: Map<String, Any?>) {
+        val sessionId = (values["session_id"] as? Number)?.toLong() ?: return
+        val start = (values["start_local_id"] as? Number)?.toLong() ?: return
+        val end = (values["end_local_id"] as? Number)?.toLong() ?: return
+        for (shard in 0..3) {
+            val fts = "message_fts_v4_$shard"
+            val aux = "message_fts_v4_aux_$shard"
+            if (!tableExists(db, fts) || !tableExists(db, aux)) continue
+            val ids = runCatching {
+                db.query(
+                    "SELECT rowid AS rid FROM ${quote(aux)} WHERE session_id = ? AND message_local_id BETWEEN ? AND ?",
+                    listOf(sessionId, start, end),
+                ).mapNotNull { (it["rid"] as? Number)?.toLong() }
+            }.getOrDefault(emptyList())
+            if (ids.isEmpty()) continue
+            val placeholders = ids.joinToString(",") { "?" }
+            runCatching {
+                db.execute("DELETE FROM ${quote(fts)} WHERE rowid IN ($placeholders)", ids)
+                db.execute("DELETE FROM ${quote(aux)} WHERE rowid IN ($placeholders)", ids)
+            }.onFailure { e -> log.warn("FTS 删除失败 {}: {}", fts, e.message) }
+        }
+    }
+
+    private fun tableExists(db: SqlcipherDb, table: String): Boolean =
+        runCatching {
+            db.queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
+        }.getOrDefault(false)
 
     /** 内容行 → 插入 FTS5 虚拟表（FTS5 自动维护 _content/_data/_idx 影子表）。 */
     private fun indexFtsRow(db: SqlcipherDb, row: SyncedRow) {

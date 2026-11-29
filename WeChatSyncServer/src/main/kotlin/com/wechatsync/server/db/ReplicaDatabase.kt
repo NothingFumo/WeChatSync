@@ -158,12 +158,18 @@ class ReplicaDatabase private constructor(
 
         val insertValues = values.toMutableMap()
         if (hasLocalId && localId != null) insertValues["local_id"] = localId
-        val cols = insertValues.keys.toList()
+        val cols = insertValues.keys.toMutableList()
+        val params = cols.map { insertValues[it] }.toMutableList()
+        if (isFts && !hasLocalId && row.rowId > 0) {
+            // FTS 库的普通表(name2id/_aux/range)以 rowid 关联，必须保留客户端 rowid
+            cols.add(0, "rowid")
+            params.add(0, row.rowId)
+        }
         val placeholders = cols.joinToString(",") { "?" }
         val verb = if (isFts) "INSERT OR REPLACE INTO" else "INSERT INTO"
         db.execute(
             "$verb $table (${cols.joinToString(",") { quote(it) }}) VALUES ($placeholders)",
-            cols.map { insertValues[it] },
+            params,
         )
         if (isFts && row.tableName.endsWith("_content", ignoreCase = true)) {
             indexFtsRow(db, row)

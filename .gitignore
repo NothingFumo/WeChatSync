@@ -58,6 +58,4 @@ UpgradeLog.htm
 
 ## Native runtime library
 !Resources/sqlcipher.dll
-
-## Native runtime library
-!Resources/sqlcipher.dll
+!WeChatSyncServer/native/dist/win-x64/wcs_sqlcipher.dll

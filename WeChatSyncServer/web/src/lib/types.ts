@@ -48,6 +48,8 @@ export interface Message {
   linkUrl?: string | null
   quoteSender?: string | null
   quoteText?: string | null
+  sessionUsername?: string | null
+  sessionDisplayName?: string | null
   isRevoke: boolean
   revokeOfServerId?: number | null
   revokeOriginal?: string | null

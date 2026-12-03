@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronLeft, ImageOff, MapPin, MessagesSquare, Mic, Search } from 'lucide-react'
+import { ChevronLeft, Copy, ImageOff, MapPin, MessagesSquare, Mic, Search } from 'lucide-react'
 import { api } from '@/lib/api'
 import { extractXmlValue, fmtDay } from '@/lib/format'
 import type { Message, MessagePage, RevokeMode, Session } from '@/lib/types'
@@ -14,6 +14,21 @@ interface ChatViewProps {
   onBack: () => void
 }
 
+const SEARCH_KINDS: Array<[string, string]> = [
+  ['all', '全部类型'],
+  ['text', '文本'],
+  ['image', '图片'],
+  ['voice', '语音'],
+  ['video', '视频'],
+  ['emoji', '表情'],
+  ['location', '位置'],
+  ['card', '名片'],
+  ['link', '链接'],
+  ['file', '文件'],
+  ['quote', '引用'],
+  ['system', '系统'],
+]
+
 const REVOKE_LABELS: Array<[RevokeMode, string]> = [
   ['marker', '原样'],
   ['original', '原文+标记'],
@@ -27,6 +42,12 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
   const [revokeMode, setRevokeMode] = useState<RevokeMode>('marker')
   const [searchInput, setSearchInput] = useState('')
   const [query, setQuery] = useState('')
+  const [kind, setKind] = useState('all')
+  const [sender, setSender] = useState('')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
+  const [anchor, setAnchor] = useState<number | null>(null)
+  const [hitIndex, setHitIndex] = useState(0)
   const [lightbox, setLightbox] = useState<string | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
@@ -37,6 +58,16 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
       const params = new URLSearchParams({ session: sessionUsername ?? '', limit: '50' })
       if (query) {
         params.set('q', query)
+        if (kind !== 'all') params.set('kind', kind)
+        if (sender.trim()) params.set('sender', sender.trim())
+        if (fromDate) {
+          const ts = Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000)
+          if (Number.isFinite(ts)) params.set('from', String(ts))
+        }
+        if (toDate) {
+          const ts = Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000)
+          if (Number.isFinite(ts)) params.set('to', String(ts))
+        }
         if (revokeMode === 'original') params.set('includeRevoked', 'true')
       } else {
         params.set('revoke', revokeMode)
@@ -45,7 +76,7 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
       const path = query ? 'search' : 'messages'
       return api.get<MessagePage>(`/api/web/${wxid}/${path}?${params}`)
     },
-    [wxid, sessionUsername, query, revokeMode],
+    [wxid, sessionUsername, query, kind, sender, fromDate, toDate, revokeMode],
   )
 
   useEffect(() => {
@@ -58,7 +89,7 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
     setMessages([])
     setNextBefore(null)
     setLoading(true)
-    fetchPage(null)
+    fetchPage(query ? null : anchor)
       .then((page) => {
         if (cancelled) return
         setMessages(page.messages)
@@ -75,7 +106,23 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
     return () => {
       cancelled = true
     }
-  }, [sessionUsername, fetchPage])
+  }, [sessionUsername, fetchPage, anchor, query])
+
+  useEffect(() => {
+    setHitIndex(0)
+  }, [query])
+
+  useEffect(() => {
+    if (!query) return
+    const el = document.querySelector('[data-hit="true"]')
+    if (el) (el as HTMLElement).scrollIntoView({ block: 'center' })
+  }, [query, hitIndex])
+
+  function openContext(message: Message) {
+    setAnchor(message.sortSeq)
+    setQuery('')
+    setSearchInput('')
+  }
 
   async function loadOlder() {
     if (!sessionUsername || loading || nextBefore === null) return
@@ -136,6 +183,14 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
             className="h-8 bg-white pl-8"
           />
         </div>
+        {anchor !== null ? (
+          <button
+            onClick={() => setAnchor(null)}
+            className="shrink-0 rounded-md border border-wx-border bg-white px-2 py-1 text-[12px] text-wx-link"
+          >
+            回到最新
+          </button>
+        ) : null}
         <select
           value={revokeMode}
           onChange={(e) => setRevokeMode(e.target.value as RevokeMode)}
@@ -148,6 +203,74 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
           ))}
         </select>
       </div>
+
+      {query ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-wx-border bg-[#f5f5f5] px-3 py-2">
+          <span className="text-[12px] text-wx-hint">{messages.length} 条结果</span>
+          {messages.length > 0 ? (
+            <span className="flex items-center gap-0.5 text-[12px] text-wx-hint">
+              <button
+                className="px-1 hover:text-wx-text"
+                onClick={() => setHitIndex((i) => Math.max(0, i - 1))}
+                title="上一处"
+              >
+                ↑
+              </button>
+              <span>
+                {hitIndex + 1}/{messages.length}
+              </span>
+              <button
+                className="px-1 hover:text-wx-text"
+                onClick={() => setHitIndex((i) => Math.min(messages.length - 1, i + 1))}
+                title="下一处"
+              >
+                ↓
+              </button>
+            </span>
+          ) : null}
+          <select
+            value={kind}
+            onChange={(e) => setKind(e.target.value)}
+            className="h-7 rounded-md border border-wx-border bg-white px-2 text-[12px] outline-none"
+          >
+            {SEARCH_KINDS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <Input
+            value={sender}
+            onChange={(e) => setSender(e.target.value)}
+            placeholder="发送者 wxid"
+            className="h-7 w-32 bg-white text-[12px]"
+          />
+          <input
+            type="date"
+            value={fromDate}
+            onChange={(e) => setFromDate(e.target.value)}
+            className="h-7 rounded-md border border-wx-border bg-white px-1.5 text-[12px] text-wx-text outline-none"
+          />
+          <span className="text-[11px] text-wx-hint">至</span>
+          <input
+            type="date"
+            value={toDate}
+            onChange={(e) => setToDate(e.target.value)}
+            className="h-7 rounded-md border border-wx-border bg-white px-1.5 text-[12px] text-wx-text outline-none"
+          />
+          <button
+            onClick={() => {
+              setKind('all')
+              setSender('')
+              setFromDate('')
+              setToDate('')
+            }}
+            className="text-[12px] text-wx-link"
+          >
+            清除筛选
+          </button>
+        </div>
+      ) : null}
 
       <div
         ref={listRef}
@@ -182,6 +305,8 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
                 wxid={wxid}
                 onImage={setLightbox}
                 showTime={showTime}
+                onOpen={query ? () => openContext(message) : undefined}
+                highlight={!!query && index === hitIndex}
               />
             )
           })}
@@ -198,15 +323,26 @@ interface MessageRowProps {
   wxid: string
   onImage: (src: string) => void
   showTime?: boolean
+  onOpen?: () => void
+  highlight?: boolean
 }
 
-function MessageRow({ message, session, wxid, onImage, showTime }: MessageRowProps) {
+function MessageRow({ message, session, wxid, onImage, showTime, onOpen, highlight }: MessageRowProps) {
   const mine = message.isSend
   const sender = message.sender ?? '?'
   const senderName = message.senderDisplayName || sender
 
   return (
-    <div className={cn('mb-3.5 flex items-start gap-2', mine && 'flex-row-reverse')}>
+    <div
+      onClick={onOpen}
+      className={cn(
+        'mb-3.5 flex items-start gap-2',
+        mine && 'flex-row-reverse',
+        onOpen && 'cursor-pointer rounded hover:bg-black/[0.03]',
+        highlight && 'bg-[#fff8d6]',
+      )}
+      data-hit={highlight ? 'true' : undefined}
+    >
       <Avatar
         name={senderName}
         seed={sender}
@@ -218,9 +354,16 @@ function MessageRow({ message, session, wxid, onImage, showTime }: MessageRowPro
           <div className="mb-1 px-1 text-left text-xs text-wx-muted">{senderName}</div>
         ) : null}
         <MessageBody message={message} session={session} wxid={wxid} mine={mine} onImage={onImage} />
-        {showTime ? (
-          <div className="mt-1 px-1 text-[11px] text-wx-hint">{fmtDay(message.createTime)}</div>
-        ) : null}
+        <div className={cn('mt-1 flex items-center gap-2 px-1 text-[11px] text-wx-hint', mine && 'justify-end')}>
+          {showTime ? <span>{fmtDay(message.createTime)}</span> : null}
+          <button
+            title="复制消息"
+            className="opacity-60 hover:opacity-100"
+            onClick={() => void navigator.clipboard?.writeText(message.content ?? '')}
+          >
+            <Copy className="h-3 w-3" />
+          </button>
+        </div>
       </div>
     </div>
   )

@@ -62,6 +62,8 @@ data class MessageDto(
     val linkUrl: String? = null,
     val quoteSender: String? = null,
     val quoteText: String? = null,
+    val sessionUsername: String? = null,
+    val sessionDisplayName: String? = null,
     val isRevoke: Boolean,
     val revokeOfServerId: Long?,
     val revokeOriginal: String?,
@@ -544,6 +546,10 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         before: Long?,
         limit: Int,
         includeRevoked: Boolean,
+        kind: String? = null,
+        sender: String? = null,
+        from: Long? = null,
+        to: Long? = null,
     ): MessagePage {
         if (q.isBlank()) return MessagePage(emptyList(), null)
         val fts = replicaStore.openRead(wxid, "db_storage/message/message_fts.db")
@@ -595,7 +601,8 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     }
             }
 
-            val top = hits.sortedByDescending { it.sortSeq }.take(limit)
+            val filtered = kind != null || !sender.isNullOrBlank() || from != null || to != null
+            val top = hits.sortedByDescending { it.sortSeq }.take(if (filtered) limit * 4 else limit)
             val sessionNames = HashMap<Long, String>()
             val sids = top.map { it.sessionId }.distinct()
             if (sids.isNotEmpty()) {
@@ -612,12 +619,21 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             }
 
             val myRowId = myRowId(wxid)
+            val contacts = contactMeta(wxid)
             val messages = ArrayList<MessageDto>(top.size)
             for (hit in top) {
+                if (messages.size >= limit) break
                 if (maxIndexed > 0 && hit.messageLocalId > maxIndexed) continue
                 val username = sessionNames[hit.sessionId] ?: continue
                 val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked) ?: continue
-                messages += msg
+                if (kind != null && kind != "all" && msg.kind != kind) continue
+                if (!sender.isNullOrBlank() && msg.sender != sender) continue
+                if (from != null && msg.createTime < from) continue
+                if (to != null && msg.createTime > to) continue
+                messages += msg.copy(
+                    sessionUsername = username,
+                    sessionDisplayName = contacts[username]?.name ?: username,
+                )
             }
             val enriched = if (includeRevoked && !session.isNullOrBlank()) {
                 attachRevokeOriginals(wxid, session, messages)

@@ -1,30 +1,32 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, auth } from '@/lib/api'
+import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 
 interface StatusResponse {
   passwordSet: boolean
+  authenticated: boolean
 }
 
 export function LoginPage() {
   const navigate = useNavigate()
   const [passwordSet, setPasswordSet] = useState<boolean | null>(null)
+  const [username, setUsername] = useState('admin')
   const [setupToken, setSetupToken] = useState('')
   const [password, setPassword] = useState('')
+  const [remember, setRemember] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    if (auth.token) {
-      navigate('/accounts', { replace: true })
-      return
-    }
     api
       .get<StatusResponse>('/api/web/status')
-      .then((s) => setPasswordSet(s.passwordSet))
+      .then((s) => {
+        setPasswordSet(s.passwordSet)
+        if (s.authenticated) navigate('/accounts', { replace: true })
+      })
       .catch(() => setPasswordSet(true))
   }, [navigate])
 
@@ -35,15 +37,13 @@ export function LoginPage() {
     setError('')
     try {
       if (!passwordSet) {
-        await api.post('/api/web/setup', { setupToken: setupToken.trim(), password })
+        await api.post('/api/web/setup', { setupToken: setupToken.trim(), username: username.trim(), password })
         setPasswordSet(true)
         setPassword('')
         setSetupToken('')
-        setError('')
         return
       }
-      const result = await api.post<{ token: string }>('/api/web/login', { password })
-      auth.set(result.token)
+      await api.post('/api/web/login', { username: username.trim(), password, remember })
       navigate('/accounts', { replace: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -59,6 +59,13 @@ export function LoginPage() {
       </div>
       <div className="mb-8 text-xl font-semibold">微信数据查看</div>
       <form onSubmit={submit} className="w-full max-w-sm rounded-xl bg-white p-6 shadow-sm">
+        <Input
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          placeholder="账户"
+          autoComplete="username"
+          className="mb-3"
+        />
         {passwordSet === false ? (
           <>
             <p className="mb-3 text-[13px] leading-relaxed text-wx-muted">
@@ -88,6 +95,16 @@ export function LoginPage() {
             autoComplete="current-password"
           />
         )}
+        {passwordSet !== false ? (
+          <label className="mt-3 flex items-center gap-2 text-[13px] text-wx-muted">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+            />
+            记住此设备 30 天
+          </label>
+        ) : null}
         <div className="min-h-[18px] pt-2 text-[13px] text-wx-danger">{error}</div>
         <Button type="submit" className="mt-3 w-full" disabled={busy}>
           {passwordSet === false ? '初始化' : '登录'}

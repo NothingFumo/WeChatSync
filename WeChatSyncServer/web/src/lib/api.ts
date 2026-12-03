@@ -1,5 +1,3 @@
-const TOKEN_KEY = 'wcss_token'
-
 export class ApiError extends Error {
   status: number
   constructor(status: number, message: string) {
@@ -9,29 +7,20 @@ export class ApiError extends Error {
 }
 
 export const auth = {
-  get token(): string {
-    return localStorage.getItem(TOKEN_KEY) ?? ''
-  },
-  set(token: string) {
-    localStorage.setItem(TOKEN_KEY, token)
-  },
   clear() {
-    localStorage.removeItem(TOKEN_KEY)
+    // 会话保存在 HttpOnly cookie 中，前端不需要也不应该读取 token。
   },
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
-  const token = auth.token
-  if (token) headers.set('Authorization', `Bearer ${token}`)
   let body = init.body
   if (body && typeof body !== 'string') {
     headers.set('Content-Type', 'application/json')
     body = JSON.stringify(body)
   }
-  const resp = await fetch(path, { ...init, headers, body })
+  const resp = await fetch(path, { ...init, headers, body, credentials: 'same-origin' })
   if (resp.status === 401) {
-    auth.clear()
     if (!location.hash.startsWith('#/login')) location.hash = '#/login'
     throw new ApiError(401, '未登录')
   }
@@ -47,10 +36,9 @@ export const api = {
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) =>
     request<T>(path, { method: 'POST', body: body as BodyInit | undefined }),
-  /** 媒体接口用 query token 鉴权（img/video/a 标签无法带 Header）。 */
+  /** 媒体接口依赖同源 cookie 鉴权（img/video/a 标签会自动携带）。 */
   mediaUrl(path: string) {
-    const sep = path.includes('?') ? '&' : '?'
-    return `${path}${sep}token=${encodeURIComponent(auth.token)}`
+    return path
   },
   avatarUrl(wxid: string, user?: string | null, md5?: string | null) {
     if (user) return api.mediaUrl(`/api/web/${wxid}/avatar?user=${encodeURIComponent(user)}`)

@@ -1,13 +1,29 @@
+import { useEffect, useState } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import type { ReactNode } from 'react'
-import { auth } from '@/lib/api'
+import { api } from '@/lib/api'
 import { LoginPage } from '@/pages/LoginPage'
 import { AccountsPage } from '@/pages/AccountsPage'
 import { ClientsPage } from '@/pages/ClientsPage'
 import { MainPage } from '@/pages/MainPage'
 
+interface StatusResponse {
+  passwordSet: boolean
+  authenticated: boolean
+}
+
 function RequireAuth({ children }: { children: ReactNode }) {
-  if (!auth.token) return <Navigate to="/login" replace />
+  const [authenticated, setAuthenticated] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    api
+      .get<StatusResponse>('/api/web/status')
+      .then((s) => setAuthenticated(s.authenticated))
+      .catch(() => setAuthenticated(false))
+  }, [])
+
+  if (authenticated === null) return null
+  if (!authenticated) return <Navigate to="/login" replace />
   return children
 }
 

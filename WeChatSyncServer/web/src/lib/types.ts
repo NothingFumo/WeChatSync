@@ -4,6 +4,8 @@ export interface Account {
   wxid: string
   hasKeys: boolean
   sessionCount: number
+  nickname?: string | null
+  avatarMd5?: string | null
 }
 
 export interface Session {

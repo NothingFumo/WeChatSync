@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ChevronLeft } from 'lucide-react'
-import { api, auth } from '@/lib/api'
+import { api } from '@/lib/api'
 import type { Account } from '@/lib/types'
 import { Avatar } from '@/components/Avatar'
 
@@ -18,7 +18,7 @@ export function AccountsPage() {
   }, [])
 
   function logout() {
-    auth.clear()
+    api.post('/api/web/logout').catch(() => undefined)
     navigate('/login', { replace: true })
   }
 
@@ -46,9 +46,15 @@ export function AccountsPage() {
             onClick={() => navigate(`/main/${encodeURIComponent(account.wxid)}`)}
             className="flex w-full items-center gap-3 border-b border-wx-border bg-white px-4 py-4 text-left hover:bg-wx-hover"
           >
-            <Avatar name={account.wxid} seed={account.wxid} className="h-12 w-12" />
+            <Avatar
+              name={account.nickname || account.wxid}
+              seed={account.wxid}
+              src={api.avatarUrl(account.wxid, account.wxid, account.avatarMd5)}
+              className="h-12 w-12"
+            />
             <div className="min-w-0 flex-1">
-              <div className="truncate text-base font-medium">{account.wxid}</div>
+              <div className="truncate text-base font-medium">{account.nickname || account.wxid}</div>
+              <div className="truncate text-[12px] text-wx-hint">{account.wxid}</div>
               <div className="mt-0.5 text-[13px] text-wx-muted">
                 {account.sessionCount} 个会话{account.hasKeys ? '' : ' · 未同步密钥'}
               </div>

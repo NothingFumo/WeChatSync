@@ -95,16 +95,15 @@ class SecurityTest {
         val st = ServerConfig.load(mapOf("WECHATSYNC_DATA_DIR" to cfg.dataDir.toString())).setupToken!!
         client.post("/api/web/setup") {
             contentType(ContentType.Application.Json)
-            setBody("""{"setupToken":"$st","password":"test12345"}""")
+            setBody("""{"setupToken":"$st","username":"admin","password":"test12345"}""")
         }
         val login = client.post("/api/web/login") {
             contentType(ContentType.Application.Json)
-            setBody("""{"password":"test12345"}""")
+            setBody("""{"username":"admin","password":"test12345"}""")
         }
-        val token = kotlinx.serialization.json.Json.parseToJsonElement(login.bodyAsText())
-            .jsonObject["token"]!!.jsonPrimitive.content
+        val cookie = login.headers["Set-Cookie"]!!.substringBefore(";")
         val resp = client.get("/api/web/wxid_ok/image?session=wxid_f&md5=../../x") {
-            header("Authorization", "Bearer $token")
+            header("Cookie", cookie)
         }
         assertEquals(HttpStatusCode.BadRequest, resp.status, "非法 md5 应 400")
     }

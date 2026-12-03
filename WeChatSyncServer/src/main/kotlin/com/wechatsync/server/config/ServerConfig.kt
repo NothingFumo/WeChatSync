@@ -32,6 +32,19 @@ data class ServerConfig(
     val adminPasswordHash: String? get() = props().getProperty("adminPasswordHash")
     val adminSalt: String? get() = props().getProperty("adminSalt")
 
+    /** 管理员账户名（默认 admin；首次初始化时可自定义）。 */
+    val adminUsername: String get() = props().getProperty("adminUsername") ?: "admin"
+
+    /** 会话 cookie 的 HMAC 签名密钥；首次使用生成并持久化，重启后会话仍有效。 */
+    val adminSessionSecret: String
+        get() {
+            val existing = props().getProperty("adminSessionSecret")
+            if (!existing.isNullOrBlank()) return existing
+            val generated = generateToken(32)
+            saveProp("adminSessionSecret", generated)
+            return generated
+        }
+
     private val propsCache = mutableMapOf<Path, Properties>()
 
     fun props(): Properties = propsCache.getOrPut(propertiesFile) {

@@ -24,6 +24,8 @@ data class SessionDto(
     val lastMsgType: Int?,
     val unreadCount: Int?,
     val avatarMd5: String?,
+    /** 公众号分类：`subscription`(订阅号) / `service`(服务号)；非公众号为 null。 */
+    val category: String? = null,
 )
 
 @Serializable
@@ -97,7 +99,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
 
     fun sessions(wxid: String): List<SessionDto> {
         val db = replicaStore.openRead(wxid, "db_storage/session/session.db") ?: return emptyList()
-        val contactMap = contactDisplayNames(wxid)
+        val contactMap = contactMeta(wxid)
         return db.use { conn ->
             runCatching {
                 conn.query(
@@ -108,9 +110,10 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                        ORDER BY COALESCE(sort_timestamp, 0) DESC"""
                 ).mapNotNull { row ->
                     val username = row["username"] as? String ?: return@mapNotNull null
+                    val meta = contactMap[username]
                     SessionDto(
                         username = username,
-                        displayName = contactMap[username] ?: username,
+                        displayName = meta?.name ?: holderName(username) ?: username,
                         type = (row["type"] as? Number)?.toInt() ?: 0,
                         summary = row["summary"] as? String,
                         lastTimestamp = (row["last_timestamp"] as? Number)?.toLong(),
@@ -118,24 +121,47 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         lastMsgType = (row["last_msg_type"] as? Number)?.toInt(),
                         unreadCount = (row["unread_count"] as? Number)?.toInt(),
                         avatarMd5 = null,
+                        category = when {
+                            username == "brandsessionholder" -> "subscription"
+                            username == "brandservicesessionholder" -> "service"
+                            else -> meta?.category
+                        },
                     )
                 }
             }.getOrDefault(emptyList())
         }
     }
 
-    private fun contactDisplayNames(wxid: String): Map<String, String> {
+    private data class ContactMeta(val name: String, val category: String?)
+
+    /** 联系人显示名 + 公众号分类（biz_info.type：1=服务号，其余=订阅号）。 */
+    private fun contactMeta(wxid: String): Map<String, ContactMeta> {
         val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db") ?: return emptyMap()
         return db.use { conn ->
             runCatching {
                 conn.query(
-                    "SELECT username, COALESCE(NULLIF(remark,''), NULLIF(nick_name,''), username) AS name FROM contact"
+                    """SELECT c.username,
+                              COALESCE(NULLIF(c.remark,''), NULLIF(c.nick_name,''), c.username) AS name,
+                              b.type AS biz_type
+                       FROM contact c LEFT JOIN biz_info b ON b.username = c.username"""
                 ).mapNotNull { row ->
                     val u = row["username"] as? String ?: return@mapNotNull null
-                    u to (row["name"] as? String ?: u)
+                    val bizType = (row["biz_type"] as? Number)?.toInt()
+                    val category = when {
+                        bizType == null -> null
+                        bizType == 1 -> "service"
+                        else -> "subscription"
+                    }
+                    u to ContactMeta(row["name"] as? String ?: u, category)
                 }.toMap()
             }.getOrDefault(emptyMap())
         }
+    }
+
+    private fun holderName(username: String): String? = when (username) {
+        "brandsessionholder" -> "订阅号"
+        "brandservicesessionholder" -> "服务号"
+        else -> null
     }
 
     // ---- 消息(跨库聚合) ----

@@ -101,6 +101,77 @@ object XmlParse {
         return items
     }
 
+    data class MomentLikeInfo(val nickname: String, val userName: String)
+
+    data class MomentCommentInfo(
+        val id: String,
+        val nickname: String,
+        val userName: String,
+        val content: String,
+        val createTime: Long?,
+        val refCommentId: String?,
+        val refNickname: String?,
+    )
+
+    data class MomentLocationInfo(val name: String, val latitude: Double, val longitude: Double)
+
+    /** 朋友圈点赞列表：`<like_user_list>` 内每个 `<user_comment>` 是一个点赞人。 */
+    fun momentLikes(xml: String): List<MomentLikeInfo> {
+        val list = Regex("""<like_user_list>([\s\S]*?)</like_user_list>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1) ?: return emptyList()
+        return Regex("""<user_comment>([\s\S]*?)</user_comment>""", RegexOption.IGNORE_CASE)
+            .findAll(list)
+            .mapNotNull { match ->
+                val body = match.groupValues[1]
+                val nickname = value(body, "nickname") ?: value(body, "nickName") ?: return@mapNotNull null
+                MomentLikeInfo(nickname, value(body, "username") ?: "")
+            }
+            .toList()
+    }
+
+    /** 朋友圈评论：`<comment_user_list>`；ref_comment_id 在同一条动态内映射被回复人昵称。 */
+    fun momentComments(xml: String): List<MomentCommentInfo> {
+        val list = Regex("""<comment_user_list>([\s\S]*?)</comment_user_list>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1) ?: return emptyList()
+        val raw = Regex("""<user_comment>([\s\S]*?)</user_comment>""", RegexOption.IGNORE_CASE)
+            .findAll(list)
+            .mapNotNull { match ->
+                val body = match.groupValues[1]
+                val nickname = value(body, "nickname") ?: value(body, "nickName") ?: return@mapNotNull null
+                MomentCommentInfo(
+                    id = value(body, "comment_id") ?: "",
+                    nickname = nickname,
+                    userName = value(body, "username") ?: "",
+                    content = value(body, "content") ?: "",
+                    createTime = value(body, "create_time")?.toLongOrNull(),
+                    refCommentId = value(body, "ref_comment_id")?.takeIf { it != "0" },
+                    refNickname = null,
+                )
+            }
+            .toList()
+        val byId = raw.associateBy { it.id }
+        return raw.map { comment ->
+            comment.copy(refNickname = comment.refCommentId?.let { byId[it]?.nickname })
+        }
+    }
+
+    /** 朋友圈位置：`<location ... poiName="..." latitude longitude />`，无地点名时返回 null。 */
+    fun momentLocation(xml: String): MomentLocationInfo? {
+        val attrs = Regex("""<location\b([^>]*)/?>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1) ?: return null
+        val name = attributeValue(attrs, "poiName") ?: attributeValue(attrs, "name") ?: return null
+        if (name.isBlank()) return null
+        return MomentLocationInfo(
+            name = name,
+            latitude = attributeValue(attrs, "latitude")?.toDoubleOrNull() ?: 0.0,
+            longitude = attributeValue(attrs, "longitude")?.toDoubleOrNull() ?: 0.0,
+        )
+    }
+
+    private fun attributeValue(attrs: String, name: String): String? =
+        Regex("""\b$name\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+            .find(attrs)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+
     /** 朋友圈 XML:图片/视频 URL 列表(CDN 直链,前端直接加载) */
     fun momentUrls(xml: String): List<String> {
         val urls = mutableListOf<String>()

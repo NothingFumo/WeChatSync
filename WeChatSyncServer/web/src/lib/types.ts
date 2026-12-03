@@ -1,0 +1,67 @@
+export type OfficialCategory = 'subscription' | 'service' | null
+
+export interface Account {
+  wxid: string
+  hasKeys: boolean
+  sessionCount: number
+}
+
+export interface Session {
+  username: string
+  displayName: string
+  type: number
+  summary?: string | null
+  lastTimestamp?: number | null
+  sortTimestamp?: number | null
+  lastMsgType?: number | null
+  unreadCount?: number | null
+  avatarMd5?: string | null
+  /** 后端按 biz_info.type 分类：订阅号 / 服务号 */
+  category?: OfficialCategory
+}
+
+export interface Message {
+  localId: number
+  serverId?: number | null
+  localType: number
+  createTime: number
+  sortSeq: number
+  isSend: boolean
+  sender?: string | null
+  content?: string | null
+  imageMd5?: string | null
+  videoMd5?: string | null
+  isRevoke: boolean
+  revokeOfServerId?: number | null
+  revokeOriginal?: string | null
+}
+
+export interface MessagePage {
+  messages: Message[]
+  nextBefore: number | null
+}
+
+export interface Contact {
+  username: string
+  displayName: string
+  localType?: number | null
+  avatarMd5?: string | null
+}
+
+export interface Moment {
+  tid: number
+  createTime: number
+  userName: string
+  text?: string | null
+  urls: string[]
+}
+
+export interface ClientInfo {
+  machineId: string
+  version?: string
+  paused?: boolean
+  pending?: number
+  fatal?: string | null
+}
+
+export type RevokeMode = 'marker' | 'original' | 'hide'

@@ -42,6 +42,8 @@
 
 - **认证**:管理密码(登录签发内存会话 token)+ 同步 API Bearer token,双通道分离。
 - **数据域**:聊天记录(跨 message_*.db 聚合)、联系人(contact.db)、朋友圈(sns.db)、消息搜索。
+- **会话分类(session category)**:`GET /api/web/{wxid}/sessions` 返回 `category`(`subscription`/`service`/null),由 `contact.db.biz_info.type` 判定(1=服务号,其余=订阅号);网页端据此把 `gh_*` 折叠为「订阅号」「服务号」两组。
+- **网页前端**:React 19 + Vite + TypeScript + Tailwind CSS v4 + shadcn/ui;源码 `web/`,构建产物 `src/main/resources/static` 同源托管(见客户端 ADR-0010)。
 - **搜索(search)**:`GET /api/web/{wxid}/search?q=&session=&before=&limit=`;默认搜主库,
   `includeRevoked=true` 时 UNION 归档表;按 `sort_seq DESC` 分页。
 - **防撤回展示(anti-recall display)**:三态——`原文+标记`(默认)/`仅标记`/`隐藏撤回`;

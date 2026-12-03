@@ -67,3 +67,9 @@ UpgradeLog.htm
 ## Deploy
 deploy.config
 dist/
+
+## Web frontend
+WeChatSyncServer/web/node_modules/
+
+## Local scratch workspace
+.scratch/

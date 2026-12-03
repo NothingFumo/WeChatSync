@@ -56,6 +56,27 @@ export interface MomentMedia {
   kind: 'image' | 'video'
 }
 
+export interface MomentLike {
+  nickname: string
+  userName: string
+}
+
+export interface MomentComment {
+  id: string
+  nickname: string
+  userName: string
+  content: string
+  createTime?: number | null
+  refCommentId?: string | null
+  refNickname?: string | null
+}
+
+export interface MomentLocation {
+  name: string
+  latitude: number
+  longitude: number
+}
+
 export interface Moment {
   tid: number
   createTime: number
@@ -65,6 +86,9 @@ export interface Moment {
   text?: string | null
   urls: string[]
   media?: MomentMedia[]
+  likes?: MomentLike[]
+  comments?: MomentComment[]
+  location?: MomentLocation | null
 }
 
 export interface ClientInfo {

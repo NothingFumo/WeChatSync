@@ -60,6 +60,23 @@ data class ContactDto(
 data class MomentMediaDto(val url: String, val thumb: String?, val key: String?, val token: String?, val kind: String)
 
 @Serializable
+data class MomentLikeDto(val nickname: String, val userName: String)
+
+@Serializable
+data class MomentCommentDto(
+    val id: String,
+    val nickname: String,
+    val userName: String,
+    val content: String,
+    val createTime: Long?,
+    val refCommentId: String?,
+    val refNickname: String?,
+)
+
+@Serializable
+data class MomentLocationDto(val name: String, val latitude: Double, val longitude: Double)
+
+@Serializable
 data class MomentDto(
     val tid: Long,
     /** 发布时间(秒)。tid 高 41 位为毫秒时间戳：`tid ushr 23`。 */
@@ -73,6 +90,9 @@ data class MomentDto(
     val urls: List<String>,
     /** 媒体项（含解密 key 与 image/video 类型）。 */
     val media: List<MomentMediaDto>,
+    val likes: List<MomentLikeDto>,
+    val comments: List<MomentCommentDto>,
+    val location: MomentLocationDto?,
 )
 
 /**
@@ -619,6 +639,17 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         media = content?.let { xml ->
                             XmlParse.momentMedia(xml).map { MomentMediaDto(it.url, it.thumb, it.key, it.token, it.kind) }
                         } ?: emptyList(),
+                        likes = content?.let { xml ->
+                            XmlParse.momentLikes(xml).map { MomentLikeDto(it.nickname, it.userName) }
+                        } ?: emptyList(),
+                        comments = content?.let { xml ->
+                            XmlParse.momentComments(xml).map {
+                                MomentCommentDto(it.id, it.nickname, it.userName, it.content, it.createTime, it.refCommentId, it.refNickname)
+                            }
+                        } ?: emptyList(),
+                        location = content?.let { xml ->
+                            XmlParse.momentLocation(xml)?.let { MomentLocationDto(it.name, it.latitude, it.longitude) }
+                        },
                     )
                 }
             }.getOrDefault(emptyList())

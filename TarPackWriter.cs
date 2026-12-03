@@ -18,24 +18,59 @@ namespace WeChatSync
         /// 把 files 打包写入 targetTarPath。
         /// </summary>
         /// <param name="files">(绝对源路径, 账号相对路径) 列表</param>
-        /// <returns>写入的条目数</returns>
-        public static int Write(string targetTarPath, IList<KeyValuePair<string, string>> files)
+        /// <param name="skipped">无法用 ustar 表示的相对路径（超长文件名），调用方需改走单文件通道</param>
+        /// <returns>实际写入的相对路径列表</returns>
+        public static List<string> Write(
+            string targetTarPath,
+            IList<KeyValuePair<string, string>> files,
+            out List<string> skipped)
         {
+            var written = new List<string>(files == null ? 0 : files.Count);
+            skipped = new List<string>();
             if (files == null || files.Count == 0)
             {
-                return 0;
+                return written;
             }
 
-            var written = 0;
             using (var output = new FileStream(targetTarPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 foreach (var pair in files)
                 {
                     var source = pair.Key;
-                    var name = (pair.Value ?? string.Empty).Replace('\\', '/').TrimStart('/');
-                    if (name.Length == 0 || name.Length > 100)
+                    var relativePath = pair.Value ?? string.Empty;
+                    var name = relativePath.Replace('\\', '/').TrimStart('/');
+                    if (name.Length == 0)
                     {
-                        continue; // 名称超长或不合法：跳过（服务器也会拒绝）
+                        skipped.Add(relativePath);
+                        continue;
+                    }
+
+                    var prefix = string.Empty;
+                    var nameBytes = Encoding.UTF8.GetBytes(name);
+                    if (nameBytes.Length > 100)
+                    {
+                        // ustar：名字超过 100 字节时按 '/' 拆成 prefix(≤155 字节) + name(≤100 字节)
+                        var split = -1;
+                        for (var i = name.Length - 1; i > 0; i--)
+                        {
+                            if (name[i] != '/') continue;
+                            var candidatePrefix = name.Substring(0, i);
+                            var candidateName = name.Substring(i + 1);
+                            if (candidateName.Length == 0) continue;
+                            if (Encoding.UTF8.GetByteCount(candidatePrefix) > 155) continue;
+                            if (Encoding.UTF8.GetByteCount(candidateName) > 100) continue;
+                            split = i;
+                            break;
+                        }
+                        if (split < 0)
+                        {
+                            // 单段文件名超过 100 字节，ustar 无法表示：交回单文件通道
+                            skipped.Add(relativePath);
+                            continue;
+                        }
+                        prefix = name.Substring(0, split);
+                        name = name.Substring(split + 1);
+                        nameBytes = Encoding.UTF8.GetBytes(name);
                     }
 
                     FileInfo info;
@@ -53,8 +88,12 @@ namespace WeChatSync
                     }
 
                     var header = new byte[BlockSize];
-                    var nameBytes = Encoding.UTF8.GetBytes(name);
                     Buffer.BlockCopy(nameBytes, 0, header, 0, nameBytes.Length);
+                    if (prefix.Length > 0)
+                    {
+                        var prefixBytes = Encoding.UTF8.GetBytes(prefix);
+                        Buffer.BlockCopy(prefixBytes, 0, header, 345, prefixBytes.Length);
+                    }
                     WriteOctal(header, 100, 8, Convert.ToInt64("644", 8));   // mode
                     WriteOctal(header, 108, 8, 0);                            // uid
                     WriteOctal(header, 116, 8, 0);                            // gid
@@ -92,7 +131,7 @@ namespace WeChatSync
                     {
                         output.Write(new byte[pad], 0, pad);
                     }
-                    written++;
+                    written.Add(relativePath);
                 }
 
                 output.Write(new byte[BlockSize * 2], 0, BlockSize * 2); // 结束块

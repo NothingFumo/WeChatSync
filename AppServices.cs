@@ -58,7 +58,7 @@ namespace WeChatSync
             _queue = new UploadQueue(_uploadClient, _checkpoint, _config.UploadConcurrency, _config.RetryDelay, _gate);
             _queue.Start();
             // 小文件批包通道(大量小文件场景:请求数降三个数量级)
-            _batchQueue = new BatchUploadQueue(_uploadClient, _checkpoint, _config, _throttle, _gate);
+            _batchQueue = new BatchUploadQueue(_uploadClient, _checkpoint, _config, _throttle, _gate, _queue);
             _batchQueue.Start();
 
             _keyStore = new KeyStore(_config);

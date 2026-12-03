@@ -30,15 +30,18 @@ namespace WeChatSync
         private DateTime _currentSinceUtc = DateTime.UtcNow;
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly SyncGate _gate;
+        private readonly UploadQueue _singleQueue;
         private Task _worker;
 
-        public BatchUploadQueue(IBatchUploadClient client, SyncCheckpointStore checkpoint, SyncConfig config, AdaptiveThrottle throttle, SyncGate gate)
+        public BatchUploadQueue(IBatchUploadClient client, SyncCheckpointStore checkpoint, SyncConfig config,
+            AdaptiveThrottle throttle, SyncGate gate, UploadQueue singleQueue = null)
         {
             _client = client;
             _checkpoint = checkpoint;
             _config = config;
             _throttle = throttle;
             _gate = gate;
+            _singleQueue = singleQueue;
         }
 
         public void Enqueue(UploadItem item)
@@ -113,6 +116,7 @@ namespace WeChatSync
 
             var accountId = pack[0].AccountId;
             var tarPath = Path.Combine(Path.GetTempPath(), "wcs-" + Guid.NewGuid().ToString("N") + ".tar");
+            var skipped = new List<string>();
             try
             {
                 for (var attempt = 0; attempt < 10 && !token.IsCancellationRequested; attempt++)
@@ -128,28 +132,28 @@ namespace WeChatSync
                     }
                     if (files.Count == 0)
                     {
-                        return; // 全部源文件已消失：放弃
+                        break; // 全部源文件已消失：放弃
                     }
 
-                    int packed;
+                    List<string> writtenNames;
                     try
                     {
-                        packed = TarPackWriter.Write(tarPath, files);
+                        writtenNames = TarPackWriter.Write(tarPath, files, out skipped);
                     }
                     catch
                     {
-                        packed = 0;
+                        writtenNames = new List<string>();
                     }
-                    if (packed == 0)
+                    if (writtenNames.Count == 0)
                     {
-                        return;
+                        break;
                     }
 
                     var sha = ComputeSha256(tarPath);
                     bool ok;
                     try
                     {
-                        ok = await _client.UploadBatchAsync(accountId, tarPath, sha, packed, token).ConfigureAwait(false);
+                        ok = await _client.UploadBatchAsync(accountId, tarPath, sha, writtenNames.Count, token).ConfigureAwait(false);
                     }
                     catch
                     {
@@ -158,8 +162,8 @@ namespace WeChatSync
 
                     if (ok)
                     {
-                        MarkPackUploaded(pack);
-                        return;
+                        MarkPackUploaded(pack, writtenNames);
+                        break;
                     }
 
                     _throttle.Pace(token);
@@ -170,13 +174,18 @@ namespace WeChatSync
                 try { if (File.Exists(tarPath)) File.Delete(tarPath); } catch { }
                 _throttle.Pace(token);
             }
+
+            // ustar 无法表示的超长单段文件名：改走单文件通道，避免被 checkpoint 误记为已上传
+            RouteUnpacked(pack, skipped);
         }
 
-        private void MarkPackUploaded(List<UploadItem> pack)
+        private void MarkPackUploaded(List<UploadItem> pack, List<string> writtenNames)
         {
             if (_checkpoint == null) return;
+            var written = new HashSet<string>(writtenNames, StringComparer.Ordinal);
             foreach (var item in pack)
             {
+                if (!written.Contains(item.RelativePath ?? string.Empty)) continue;
                 try
                 {
                     var info = new FileInfo(item.SourcePath);
@@ -189,6 +198,23 @@ namespace WeChatSync
                 catch
                 {
                     // 忽略：checkpoint 失败只影响去重，不影响正确性
+                }
+            }
+        }
+
+        private void RouteUnpacked(List<UploadItem> pack, List<string> skipped)
+        {
+            if (_singleQueue == null || skipped.Count == 0) return;
+            var set = new HashSet<string>(skipped, StringComparer.Ordinal);
+            foreach (var item in pack)
+            {
+                if (!set.Contains(item.RelativePath ?? string.Empty)) continue;
+                try
+                {
+                    if (File.Exists(item.SourcePath)) _singleQueue.Enqueue(item);
+                }
+                catch
+                {
                 }
             }
         }

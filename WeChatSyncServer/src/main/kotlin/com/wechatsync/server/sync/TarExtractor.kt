@@ -52,7 +52,9 @@ object TarExtractor {
             val size = parseOctal(data, (offset + 124).toInt(), 12) ?: return TarResult(extracted, total)
             val typeFlag = header[156].toInt().toChar()
             val nameBytes = header.copyOfRange(0, 100)
-            val name = String(nameBytes, Charsets.UTF_8).trimEnd('\u0000', ' ')
+            val baseName = String(nameBytes, Charsets.UTF_8).trimEnd('\u0000', ' ')
+            val prefix = String(header.copyOfRange(345, 500), Charsets.UTF_8).trimEnd('\u0000', ' ')
+            val name = if (prefix.isEmpty()) baseName else "$prefix/$baseName"
             if (name.isEmpty()) { offset += 512; continue }
 
             when (typeFlag) {

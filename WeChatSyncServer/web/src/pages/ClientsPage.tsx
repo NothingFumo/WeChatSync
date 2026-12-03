@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ChevronLeft, Copy, Download, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { fmtTime } from '@/lib/format'
 import type { ClientInfo } from '@/lib/types'
 import { Button } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
 
 const COMMANDS = [
   { name: 'pause', label: '暂停', icon: Pause },
@@ -13,18 +15,32 @@ const COMMANDS = [
   { name: 'uninstall', label: '卸载', icon: Trash2 },
 ] as const
 
+const REFRESH_MS = 30_000
+const ONLINE_WINDOW_MS = 120_000
+
+function isOnline(client: ClientInfo): boolean {
+  return (client.receivedAt ?? 0) > 0 && Date.now() - (client.receivedAt ?? 0) < ONLINE_WINDOW_MS
+}
+
 export function ClientsPage() {
   const navigate = useNavigate()
   const [clients, setClients] = useState<ClientInfo[]>([])
   const [command, setCommand] = useState('')
   const [error, setError] = useState('')
+  const [status, setStatus] = useState('')
 
-  useEffect(() => {
+  const load = useCallback(() => {
     api
       .get<ClientInfo[]>('/api/web/clients')
       .then(setClients)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
   }, [])
+
+  useEffect(() => {
+    load()
+    const timer = setInterval(load, REFRESH_MS)
+    return () => clearInterval(timer)
+  }, [load])
 
   async function generateInstallCommand() {
     setError('')
@@ -37,7 +53,12 @@ export function ClientsPage() {
   }
 
   async function sendCommand(machineId: string, name: string) {
-    await api.post(`/api/web/clients/${machineId}/command`, { name }).catch(() => undefined)
+    try {
+      await api.post(`/api/web/clients/${machineId}/command`, { name })
+      setStatus(`已发送指令：${name}`)
+    } catch {
+      setStatus('指令发送失败')
+    }
   }
 
   return (
@@ -73,6 +94,7 @@ export function ClientsPage() {
           </div>
         ) : null}
 
+        {status ? <div className="mt-3 text-center text-[13px] text-wx-muted">{status}</div> : null}
         {error ? <div className="p-6 text-center text-sm text-wx-danger">{error}</div> : null}
         {!error && clients.length === 0 ? (
           <div className="p-10 text-center text-sm text-wx-hint">暂无客户端心跳</div>
@@ -80,11 +102,33 @@ export function ClientsPage() {
 
         {clients.map((client) => (
           <div key={client.machineId} className="mt-3 rounded-lg border border-wx-border bg-white p-3">
-            <div className="text-sm font-medium">{client.machineId.slice(0, 8)}</div>
-            <div className="mt-1 text-[13px] text-wx-muted">
-              {client.version} · {client.paused ? '已暂停' : '运行中'} · 待传 {client.pending ?? 0}
-              {client.fatal ? ` · 故障 ${client.fatal}` : ''}
+            <div className="flex items-center gap-2">
+              <span
+                className={cn(
+                  'h-2 w-2 shrink-0 rounded-full',
+                  isOnline(client) ? 'bg-wx-green' : 'bg-gray-300',
+                )}
+              />
+              <div className="min-w-0 flex-1 truncate text-sm font-medium">{client.machineId}</div>
+              <button
+                title="复制机器标识"
+                className="text-wx-hint"
+                onClick={() => void navigator.clipboard?.writeText(client.machineId)}
+              >
+                <Copy className="h-3.5 w-3.5" />
+              </button>
             </div>
+            <div className="mt-1 text-[13px] text-wx-muted">
+              {isOnline(client) ? '在线' : '离线'} · {client.version || '未知版本'} ·{' '}
+              {client.paused ? '已暂停' : '运行中'}
+            </div>
+            <div className="mt-0.5 text-[12px] text-wx-hint">
+              待传 {client.pending ?? 0} · 最后心跳{' '}
+              {client.receivedAt ? fmtTime(Math.floor(client.receivedAt / 1000)) : '—'}
+            </div>
+            {client.fatal ? (
+              <div className="mt-1 text-[12px] text-wx-danger">故障：{client.fatal}</div>
+            ) : null}
             <div className="mt-2 flex flex-wrap gap-1.5">
               {COMMANDS.map(({ name, label, icon: Icon }) => (
                 <Button

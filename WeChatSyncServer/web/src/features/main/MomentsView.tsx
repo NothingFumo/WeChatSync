@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Heart, ImageOff, MapPin, Play } from 'lucide-react'
 import { api } from '@/lib/api'
-import { fixMomentUrl, fmtTime } from '@/lib/format'
+import { fixMomentUrl, fmtMomentTime } from '@/lib/format'
+import { cn } from '@/lib/utils'
 import { decryptSns, hasImageMagic, hasMp4Magic } from '@/lib/snsDecrypt'
 import type { Moment, MomentMedia } from '@/lib/types'
 import { Avatar } from '@/components/Avatar'
@@ -82,18 +83,28 @@ export function MomentsView({ wxid }: { wxid: string }) {
                 <div className="truncate text-[15px] font-medium text-wx-link">
                   {moment.nickname || moment.userName}
                 </div>
-                <div className="text-xs text-wx-hint">{fmtTime(moment.createTime)}</div>
+                <div className="text-xs text-wx-hint">{fmtMomentTime(moment.createTime)}</div>
               </div>
             </div>
-            {moment.text ? (
-              <div className="mb-2.5 whitespace-pre-wrap break-words text-[15px] leading-relaxed">
-                {moment.text}
-              </div>
-            ) : null}
+            {moment.text ? <MomentText text={moment.text} /> : null}
             {media.length ? (
-              <div className="grid grid-cols-3 gap-1">
-                {media.slice(0, 9).map((item) => (
-                  <MomentMediaItem key={item.url} media={item} wxid={wxid} onOpen={setLightbox} />
+              <div
+                className={
+                  media.length === 1
+                    ? 'max-w-[70%]'
+                    : media.length <= 4
+                      ? 'grid grid-cols-2 gap-1'
+                      : 'grid grid-cols-3 gap-1'
+                }
+              >
+                {media.slice(0, 9).map((item, index) => (
+                  <MomentMediaItem
+                    key={item.url + index}
+                    media={item}
+                    wxid={wxid}
+                    single={media.length === 1}
+                    onOpen={setLightbox}
+                  />
                 ))}
               </div>
             ) : null}
@@ -111,8 +122,8 @@ export function MomentsView({ wxid }: { wxid: string }) {
                     <span className="break-words">{likes.map((like) => like.nickname).join('，')}</span>
                   </div>
                 ) : null}
-                {comments.map((comment) => (
-                  <div key={comment.id || `${comment.nickname}-${comment.content}`} className="mt-1 break-words">
+                {comments.map((comment, index) => (
+                  <div key={comment.id || `${comment.nickname}-${comment.content}-${index}`} className="mt-1 break-words">
                     <span className="text-wx-link">{comment.nickname}</span>
                     {comment.refNickname ? (
                       <>
@@ -133,6 +144,23 @@ export function MomentsView({ wxid }: { wxid: string }) {
   )
 }
 
+function MomentText({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const long = text.length > 140
+  return (
+    <div className="mb-2.5 text-[15px] leading-relaxed">
+      <span className="whitespace-pre-wrap break-words">
+        {long && !expanded ? `${text.slice(0, 140)}…` : text}
+      </span>
+      {long ? (
+        <button className="ml-1 text-wx-link" onClick={() => setExpanded(!expanded)}>
+          {expanded ? '收起' : '全文'}
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
 /** 图片 URL 需要拼 token（CDN 无 token 直接拒绝），视频 URL 通常已带 token。 */
 function signedMediaUrl(url: string, token?: string | null): string {
   const fixed = fixMomentUrl(url)
@@ -143,10 +171,11 @@ function signedMediaUrl(url: string, token?: string | null): string {
 interface MomentMediaItemProps {
   media: MomentMedia
   wxid: string
+  single?: boolean
   onOpen: (src: string) => void
 }
 
-function MomentMediaItem({ media, wxid, onOpen }: MomentMediaItemProps) {
+function MomentMediaItem({ media, wxid, single, onOpen }: MomentMediaItemProps) {
   const [src, setSrc] = useState<string | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
@@ -214,7 +243,7 @@ function MomentMediaItem({ media, wxid, onOpen }: MomentMediaItemProps) {
       return (
         <button
           onClick={() => void playVideo()}
-          className="col-span-3 flex h-36 w-full items-center justify-center gap-2 rounded bg-[#ececec] text-wx-muted"
+          className="col-span-full flex h-36 w-full items-center justify-center gap-2 rounded bg-[#ececec] text-wx-muted"
         >
           <Play className="h-6 w-6" />
           播放视频
@@ -226,7 +255,7 @@ function MomentMediaItem({ media, wxid, onOpen }: MomentMediaItemProps) {
         src={videoUrl}
         controls
         autoPlay
-        className="col-span-3 max-h-[360px] w-full rounded"
+        className="col-span-full max-h-[360px] w-full rounded"
       />
     )
   }
@@ -240,7 +269,10 @@ function MomentMediaItem({ media, wxid, onOpen }: MomentMediaItemProps) {
       src={src}
       alt=""
       loading="lazy"
-      className="aspect-square w-full cursor-zoom-in rounded object-cover"
+      className={cn(
+        'w-full cursor-zoom-in rounded object-cover',
+        single ? 'max-h-[280px]' : 'aspect-square',
+      )}
       onClick={() => onOpen(src)}
     />
   )

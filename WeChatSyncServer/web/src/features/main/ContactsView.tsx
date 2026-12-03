@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react'
+import { Search } from 'lucide-react'
 import { api } from '@/lib/api'
 import type { Contact } from '@/lib/types'
 import { Avatar } from '@/components/Avatar'
+import { Input } from '@/components/ui/input'
 
 export function ContactsView({ wxid }: { wxid: string }) {
   const [contacts, setContacts] = useState<Contact[]>([])
+  const [query, setQuery] = useState('')
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -16,20 +19,40 @@ export function ContactsView({ wxid }: { wxid: string }) {
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
   }, [wxid])
 
+  const keyword = query.trim().toLowerCase()
+  const filtered = keyword
+    ? contacts.filter((contact) =>
+        [contact.displayName, contact.alias, contact.username, contact.remark, contact.nickname, contact.description]
+          .some((value) => (value ?? '').toLowerCase().includes(keyword)),
+      )
+    : contacts
+
   return (
     <div className="flex h-full flex-col bg-wx-list">
       <div className="flex h-11 shrink-0 items-center justify-center border-b border-wx-border text-[17px] font-medium md:hidden">
         通讯录
       </div>
-      <div className="shrink-0 px-4 pb-1 pt-3 text-[13px] text-wx-hint">
-        共 {contacts.length} 位联系人
+      <div className="shrink-0 px-3 pb-1 pt-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-wx-hint" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索联系人/备注/微信号"
+            className="h-8 bg-white pl-8"
+          />
+        </div>
+        <div className="px-1 pt-1 text-[12px] text-wx-hint">
+          共 {contacts.length} 位联系人
+          {query ? ` · 匹配 ${filtered.length}` : ''}
+        </div>
       </div>
       <div className="flex-1 overflow-y-auto">
         {error ? <div className="p-10 text-center text-sm text-wx-hint">{error}</div> : null}
         {!error && contacts.length === 0 ? (
           <div className="p-10 text-center text-sm text-wx-hint">暂无联系人</div>
         ) : null}
-        {contacts.map((contact) => (
+        {filtered.map((contact) => (
           <div
             key={contact.username}
             className="flex items-center gap-3 border-b border-wx-border bg-white px-4 py-2.5"

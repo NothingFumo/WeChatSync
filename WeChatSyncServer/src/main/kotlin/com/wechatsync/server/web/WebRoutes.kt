@@ -142,7 +142,11 @@ fun Route.webRoutes(
             val before = call.request.queryParameters["before"]?.toLongOrNull()
             val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 200)
             val includeRevoked = call.request.queryParameters["includeRevoked"] == "true"
-            call.respond(queries.search(wxid, q, session, before, limit, includeRevoked))
+            val kind = call.request.queryParameters["kind"]
+            val sender = call.request.queryParameters["sender"]
+            val from = call.request.queryParameters["from"]?.toLongOrNull()
+            val to = call.request.queryParameters["to"]?.toLongOrNull()
+            call.respond(queries.search(wxid, q, session, before, limit, includeRevoked, kind, sender, from, to))
         }
 
         get("/{wxid}/contacts") {

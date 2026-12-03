@@ -39,6 +39,7 @@ export function MainPage() {
     />
   )
 
+
   if (!desktop) {
     const chatting = tab === 'chat' && selected !== null
     return (

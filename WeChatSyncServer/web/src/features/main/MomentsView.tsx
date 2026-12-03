@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
+import { ImageOff, Play } from 'lucide-react'
 import { api } from '@/lib/api'
-import { fmtTime } from '@/lib/format'
-import type { Moment } from '@/lib/types'
+import { fixMomentUrl, fmtTime } from '@/lib/format'
+import { decryptSns, hasImageMagic, hasMp4Magic } from '@/lib/snsDecrypt'
+import type { Moment, MomentMedia } from '@/lib/types'
 import { Avatar } from '@/components/Avatar'
 import { Lightbox } from '@/components/Lightbox'
 
@@ -11,7 +13,6 @@ export function MomentsView({ wxid }: { wxid: string }) {
   const [error, setError] = useState('')
   const [lightbox, setLightbox] = useState<string | null>(null)
   const loadingRef = useRef(false)
-  const scrollRef = useRef<HTMLDivElement>(null)
 
   async function load(beforeTid?: number | null) {
     if (loadingRef.current) return
@@ -42,7 +43,6 @@ export function MomentsView({ wxid }: { wxid: string }) {
 
   return (
     <div
-      ref={scrollRef}
       onScroll={(e) => {
         const el = e.currentTarget
         if (el.scrollTop + el.clientHeight > el.scrollHeight - 120 && before) void load(before)
@@ -56,40 +56,162 @@ export function MomentsView({ wxid }: { wxid: string }) {
       {!error && moments.length === 0 ? (
         <div className="p-10 text-center text-sm text-wx-hint">暂无朋友圈数据</div>
       ) : null}
-      {moments.map((moment) => (
-        <article key={moment.tid} className="mx-2.5 mt-2.5 rounded-lg bg-white p-3.5">
-          <div className="mb-2.5 flex items-center gap-2.5">
-            <Avatar name={moment.userName} seed={moment.userName} className="h-9 w-9" />
-            <div className="min-w-0">
-              <div className="truncate text-[15px] font-medium text-wx-link">{moment.userName}</div>
-              <div className="text-xs text-wx-hint">{fmtTime(moment.createTime)}</div>
+      {moments.map((moment) => {
+        const media: MomentMedia[] =
+          moment.media && moment.media.length > 0
+            ? moment.media
+            : (moment.urls ?? []).map((url) => ({
+                url,
+                kind: 'image' as const,
+                key: null,
+                thumb: null,
+                token: null,
+              }))
+        return (
+          <article key={moment.tid} className="mx-2.5 mt-2.5 rounded-lg bg-white p-3.5">
+            <div className="mb-2.5 flex items-center gap-2.5">
+              <Avatar
+                name={moment.nickname || moment.userName}
+                seed={moment.userName}
+                src={api.avatarUrl(wxid, moment.userName, moment.avatarMd5)}
+                className="h-9 w-9"
+              />
+              <div className="min-w-0">
+                <div className="truncate text-[15px] font-medium text-wx-link">
+                  {moment.nickname || moment.userName}
+                </div>
+                <div className="text-xs text-wx-hint">{fmtTime(moment.createTime)}</div>
+              </div>
             </div>
-          </div>
-          {moment.text ? (
-            <div className="mb-2.5 whitespace-pre-wrap break-words text-[15px] leading-relaxed">
-              {moment.text}
-            </div>
-          ) : null}
-          {moment.urls.length ? (
-            <div className="grid grid-cols-3 gap-1">
-              {moment.urls.slice(0, 9).map((url) => (
-                <img
-                  key={url}
-                  src={url}
-                  alt=""
-                  className="aspect-square w-full cursor-zoom-in rounded object-cover"
-                  loading="lazy"
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none'
-                  }}
-                  onClick={() => setLightbox(url)}
-                />
-              ))}
-            </div>
-          ) : null}
-        </article>
-      ))}
+            {moment.text ? (
+              <div className="mb-2.5 whitespace-pre-wrap break-words text-[15px] leading-relaxed">
+                {moment.text}
+              </div>
+            ) : null}
+            {media.length ? (
+              <div className="grid grid-cols-3 gap-1">
+                {media.slice(0, 9).map((item) => (
+                  <MomentMediaItem key={item.url} media={item} wxid={wxid} onOpen={setLightbox} />
+                ))}
+              </div>
+            ) : null}
+          </article>
+        )
+      })}
       <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
     </div>
+  )
+}
+
+/** 图片 URL 需要拼 token（CDN 无 token 直接拒绝），视频 URL 通常已带 token。 */
+function signedMediaUrl(url: string, token?: string | null): string {
+  const fixed = fixMomentUrl(url)
+  if (!token || /[?&]token=/.test(fixed)) return fixed
+  return `${fixed}${fixed.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}&idx=1`
+}
+
+interface MomentMediaItemProps {
+  media: MomentMedia
+  wxid: string
+  onOpen: (src: string) => void
+}
+
+function MomentMediaItem({ media, wxid, onOpen }: MomentMediaItemProps) {
+  const [src, setSrc] = useState<string | null>(null)
+  const [videoUrl, setVideoUrl] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+  const signed = signedMediaUrl(media.url, media.token)
+  const proxyUrl = api.mediaUrl(`/api/web/${wxid}/sns-media?url=${encodeURIComponent(signed)}`)
+
+  useEffect(() => {
+    if (media.kind === 'video') return
+    let cancelled = false
+    let objectUrl: string | null = null
+    ;(async () => {
+      try {
+        const resp = await fetch(proxyUrl)
+        if (!resp.ok) throw new Error('proxy')
+        const buffer = await resp.arrayBuffer()
+        let bytes: Uint8Array = new Uint8Array(buffer)
+        if (!hasImageMagic(bytes) && media.key) {
+          try {
+            bytes = await decryptSns(buffer, media.key)
+          } catch {
+            bytes = new Uint8Array(buffer)
+          }
+        }
+        const copy = new Uint8Array(bytes.length)
+        copy.set(bytes)
+        objectUrl = URL.createObjectURL(new Blob([copy]))
+        if (!cancelled) setSrc(objectUrl)
+      } catch {
+        if (!cancelled) setFailed(true)
+      }
+    })()
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [proxyUrl, media.key, media.kind])
+
+  async function playVideo() {
+    try {
+      const resp = await fetch(proxyUrl)
+      if (!resp.ok) throw new Error('proxy')
+      const buffer = await resp.arrayBuffer()
+      const all = new Uint8Array(buffer)
+      if (!hasMp4Magic(all) && media.key) {
+        // 微信只加密视频前 128KB
+        const head = await decryptSns(buffer, media.key, 131072)
+        all.set(head, 0)
+      }
+      setVideoUrl(URL.createObjectURL(new Blob([all], { type: 'video/mp4' })))
+    } catch {
+      setFailed(true)
+    }
+  }
+
+  if (failed) {
+    return (
+      <div className="flex aspect-square w-full items-center justify-center rounded bg-[#ececec] text-wx-hint">
+        <ImageOff className="h-5 w-5" />
+      </div>
+    )
+  }
+
+  if (media.kind === 'video') {
+    if (!videoUrl) {
+      return (
+        <button
+          onClick={() => void playVideo()}
+          className="col-span-3 flex h-36 w-full items-center justify-center gap-2 rounded bg-[#ececec] text-wx-muted"
+        >
+          <Play className="h-6 w-6" />
+          播放视频
+        </button>
+      )
+    }
+    return (
+      <video
+        src={videoUrl}
+        controls
+        autoPlay
+        className="col-span-3 max-h-[360px] w-full rounded"
+      />
+    )
+  }
+
+  if (!src) {
+    return <div className="aspect-square w-full animate-pulse rounded bg-[#ececec]" />
+  }
+
+  return (
+    <img
+      src={src}
+      alt=""
+      loading="lazy"
+      className="aspect-square w-full cursor-zoom-in rounded object-cover"
+      onClick={() => onOpen(src)}
+    />
   )
 }

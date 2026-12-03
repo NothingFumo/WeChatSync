@@ -34,7 +34,12 @@ export function ContactsView({ wxid }: { wxid: string }) {
             key={contact.username}
             className="flex items-center gap-3 border-b border-wx-border bg-white px-4 py-2.5"
           >
-            <Avatar name={contact.displayName} seed={contact.username} className="h-9 w-9" />
+            <Avatar
+              name={contact.displayName}
+              seed={contact.username}
+              src={api.avatarUrl(wxid, contact.username, contact.avatarMd5)}
+              className="h-9 w-9"
+            />
             <div className="min-w-0">
               <div className="truncate text-[15px]">{contact.displayName}</div>
               <div className="truncate text-[12px] text-wx-hint">{contact.username}</div>

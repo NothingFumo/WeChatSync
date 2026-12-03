@@ -32,3 +32,14 @@ export function extractXmlValue(xml: string | null | undefined, tag: string): st
   const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'i').exec(xml)
   return match ? match[1].trim() : null
 }
+
+/**
+ * 朋友圈媒体 URL：解 HTML 实体、升级 https，并把缩略图尺寸段（/150、/200、/480）换成 /0 取原图。
+ * 与 WeFlow `fixSnsUrl` 的图片处理一致。
+ */
+export function fixMomentUrl(raw: string): string {
+  const unescaped = raw.replace(/&amp;/g, '&').replace(/^http:\/\//, 'https://')
+  const [path, query] = unescaped.split('?')
+  const fixedPath = path.replace(/\/(?:150|200|480)$/, '/0')
+  return query ? `${fixedPath}?${query}` : fixedPath
+}

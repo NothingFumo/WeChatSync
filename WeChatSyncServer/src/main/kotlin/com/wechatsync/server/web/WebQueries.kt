@@ -57,6 +57,8 @@ data class ContactDto(
 @Serializable
 data class MomentDto(
     val tid: Long,
+    /** 发布时间(秒)。tid 高 41 位为毫秒时间戳：`tid ushr 23`。 */
+    val createTime: Long,
     val userName: String,
     val text: String?,
     val urls: List<String>,
@@ -559,8 +561,10 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 val params = if (before != null) listOf(before, limit) else listOf(limit)
                 conn.query(sql, params).mapNotNull { row ->
                     val content = row["content"] as? String
+                    val tid = (row["tid"] as? Number)?.toLong() ?: 0L
                     MomentDto(
-                        tid = (row["tid"] as? Number)?.toLong() ?: 0L,
+                        tid = tid,
+                        createTime = (tid ushr 23) / 1000,
                         userName = row["user_name"] as? String ?: "",
                         text = content?.let { XmlParse.momentText(it) },
                         urls = content?.let { XmlParse.momentUrls(it) } ?: emptyList(),

@@ -679,7 +679,7 @@ function renderMoment(m) {
   const avatar = el('div', 'avatar', (m.userName || '?').slice(0, 1));
   const meta = el('div', null);
   meta.appendChild(el('div', 'moment-name', m.userName));
-  meta.appendChild(el('div', 'moment-time', fmtTime(m.tid ? (m.tid >> 23) / 1000 : 0)));
+  meta.appendChild(el('div', 'moment-time', fmtTime(m.createTime)));
   head.append(avatar, meta);
   card.appendChild(head);
   if (m.text) card.appendChild(el('div', 'moment-text', m.text));

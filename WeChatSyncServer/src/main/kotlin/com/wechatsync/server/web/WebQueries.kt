@@ -97,6 +97,15 @@ data class ContactDto(
 data class MomentMediaDto(val url: String, val thumb: String?, val key: String?, val token: String?, val kind: String)
 
 @Serializable
+data class MomentAuthorDto(
+    val username: String,
+    val displayName: String,
+    val avatarMd5: String? = null,
+    val postCount: Int = 0,
+    val latestTime: Long = 0L,
+)
+
+@Serializable
 data class MomentLikeDto(val nickname: String, val userName: String)
 
 @Serializable
@@ -755,7 +764,16 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
 
     // ---- 朋友圈 ----
 
-    fun moments(wxid: String, before: Long?, limit: Int): List<MomentDto> {
+    fun moments(
+        wxid: String,
+        before: Long?,
+        limit: Int,
+        q: String? = null,
+        author: String? = null,
+        from: Long? = null,
+        to: Long? = null,
+        kind: String? = null,
+    ): List<MomentDto> {
         val db = replicaStore.openRead(wxid, "db_storage/sns/sns.db") ?: return emptyList()
         val contacts = contactMeta(wxid)
         return db.use { conn ->
@@ -764,30 +782,42 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
                     listOf("_wcs_sns_timeline_archive"),
                 ).isNotEmpty()
+                val where = mutableListOf<String>()
+                val whereParams = mutableListOf<Any?>()
+                if (before != null) {
+                    where += "tid < ?"
+                    whereParams += before
+                }
+                if (!author.isNullOrBlank()) {
+                    where += "user_name = ?"
+                    whereParams += author
+                }
+                if (!q.isNullOrBlank()) {
+                    where += "content LIKE ?"
+                    whereParams += "%$q%"
+                }
+                val filtered = !kind.isNullOrBlank() || from != null || to != null
+                val fetchLimit = if (filtered) limit * 5 else limit
+
                 val sql = if (hasArchive) {
                     buildString {
                         append("SELECT tid, user_name, content FROM (")
                         append("SELECT tid, user_name, content FROM \"SnsTimeLine\"")
-                        if (before != null) append(" WHERE tid < ?")
+                        if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
                         append(" UNION ALL ")
                         append("SELECT a.tid, a.user_name, a.content FROM \"_wcs_sns_timeline_archive\" a")
                         append(" WHERE NOT EXISTS (SELECT 1 FROM \"SnsTimeLine\" m WHERE m.tid = a.tid)")
-                        if (before != null) append(" AND a.tid < ?")
+                        if (where.isNotEmpty()) append(" AND ").append(where.joinToString(" AND "))
                         append(") ORDER BY tid DESC LIMIT ?")
                     }
                 } else {
                     buildString {
                         append("SELECT tid, user_name, content FROM \"SnsTimeLine\"")
-                        if (before != null) append(" WHERE tid < ?")
+                        if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
                         append(" ORDER BY tid DESC LIMIT ?")
                     }
                 }
-                val params = when {
-                    hasArchive && before != null -> listOf(before, before, limit)
-                    hasArchive -> listOf(limit)
-                    before != null -> listOf(before, limit)
-                    else -> listOf(limit)
-                }
+                val params = if (hasArchive) whereParams + whereParams + fetchLimit else whereParams + fetchLimit
                 conn.query(sql, params).mapNotNull { row ->
                     val content = row["content"] as? String
                     val tid = (row["tid"] as? Number)?.toLong() ?: 0L
@@ -815,12 +845,48 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                             }
                         } ?: emptyList(),
                         location = content?.let { xml ->
-                            XmlParse.momentLocation(xml)?.let { MomentLocationDto(it.name, it.latitude, it.longitude) }
+                            XmlParse.momentLocation(xml)?.let { info -> MomentLocationDto(info.name, info.latitude, info.longitude) }
                         },
                     )
-                }
+                }.filter { moment ->
+                    (kind.isNullOrBlank() || kind == "all" || momentMatchesKind(moment, kind)) &&
+                        (from == null || moment.createTime >= from) &&
+                        (to == null || moment.createTime <= to)
+                }.take(limit)
             }.getOrDefault(emptyList())
         }
+    }
+
+    /** 朋友圈作者聚合：发布数 + 最近发布时间（用于作者筛选）。 */
+    fun momentAuthors(wxid: String): List<MomentAuthorDto> {
+        val db = replicaStore.openRead(wxid, "db_storage/sns/sns.db") ?: return emptyList()
+        val contacts = contactMeta(wxid)
+        return db.use { conn ->
+            runCatching {
+                conn.query(
+                    """SELECT user_name, COUNT(*) AS cnt, MAX(tid) AS latest
+                       FROM SnsTimeLine GROUP BY user_name"""
+                ).mapNotNull { row ->
+                    val username = row["user_name"] as? String ?: return@mapNotNull null
+                    val latest = (row["latest"] as? Number)?.toLong() ?: 0L
+                    MomentAuthorDto(
+                        username = username,
+                        displayName = contacts[username]?.name ?: username,
+                        avatarMd5 = contacts[username]?.avatarMd5,
+                        postCount = (row["cnt"] as? Number)?.toInt() ?: 0,
+                        latestTime = (latest ushr 23) / 1000,
+                    )
+                }.sortedByDescending { it.latestTime }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    private fun momentMatchesKind(moment: MomentDto, kind: String): Boolean = when (kind) {
+        "image" -> moment.media.any { it.kind == "image" }
+        "video" -> moment.media.any { it.kind == "video" }
+        "location" -> moment.location != null
+        "text" -> moment.media.isEmpty() && moment.location == null && !moment.text.isNullOrBlank()
+        else -> true
     }
 
     // ---- 媒体定位 ----

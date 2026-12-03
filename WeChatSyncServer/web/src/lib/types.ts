@@ -108,6 +108,14 @@ export interface MomentLocation {
   longitude: number
 }
 
+export interface MomentAuthor {
+  username: string
+  displayName: string
+  avatarMd5?: string | null
+  postCount: number
+  latestTime: number
+}
+
 export interface Moment {
   tid: number
   createTime: number

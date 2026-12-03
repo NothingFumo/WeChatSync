@@ -157,7 +157,16 @@ fun Route.webRoutes(
             val wxid = call.parameters["wxid"] ?: ""
             val before = call.request.queryParameters["before"]?.toLongOrNull()
             val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 20).coerceIn(1, 100)
-            call.respond(queries.moments(wxid, before, limit))
+            val q = call.request.queryParameters["q"]
+            val author = call.request.queryParameters["author"]
+            val from = call.request.queryParameters["from"]?.toLongOrNull()
+            val to = call.request.queryParameters["to"]?.toLongOrNull()
+            val kind = call.request.queryParameters["kind"]
+            call.respond(queries.moments(wxid, before, limit, q, author, from, to, kind))
+        }
+
+        get("/{wxid}/moments/authors") {
+            call.respond(queries.momentAuthors(call.parameters["wxid"] ?: ""))
         }
 
         // ---- 媒体 ----

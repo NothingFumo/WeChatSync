@@ -1,16 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
-import { Heart, ImageOff, MapPin, Play } from 'lucide-react'
+import { Copy, Heart, ImageOff, MapPin, Play, Search } from 'lucide-react'
 import { api } from '@/lib/api'
 import { fixMomentUrl, fmtMomentTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { decryptSns, hasImageMagic, hasMp4Magic } from '@/lib/snsDecrypt'
-import type { Moment, MomentMedia } from '@/lib/types'
+import type { Moment, MomentAuthor, MomentMedia } from '@/lib/types'
 import { Avatar } from '@/components/Avatar'
+import { Input } from '@/components/ui/input'
 import { Lightbox } from '@/components/Lightbox'
 
 export function MomentsView({ wxid }: { wxid: string }) {
   const [moments, setMoments] = useState<Moment[]>([])
   const [before, setBefore] = useState<number | null>(null)
+  const [authors, setAuthors] = useState<MomentAuthor[]>([])
+  const [q, setQ] = useState('')
+  const [author, setAuthor] = useState('')
+  const [kind, setKind] = useState('all')
+  const [fromDate, setFromDate] = useState('')
+  const [toDate, setToDate] = useState('')
   const [error, setError] = useState('')
   const [lightbox, setLightbox] = useState<string | null>(null)
   const loadingRef = useRef(false)
@@ -19,8 +26,20 @@ export function MomentsView({ wxid }: { wxid: string }) {
     if (loadingRef.current) return
     loadingRef.current = true
     try {
-      const suffix = beforeTid ? `&before=${beforeTid}` : ''
-      const page = await api.get<Moment[]>(`/api/web/${wxid}/moments?limit=20${suffix}`)
+      const params = new URLSearchParams({ limit: '20' })
+      if (beforeTid) params.set('before', String(beforeTid))
+      if (q.trim()) params.set('q', q.trim())
+      if (author) params.set('author', author)
+      if (kind !== 'all') params.set('kind', kind)
+      if (fromDate) {
+        const ts = Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000)
+        if (Number.isFinite(ts)) params.set('from', String(ts))
+      }
+      if (toDate) {
+        const ts = Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000)
+        if (Number.isFinite(ts)) params.set('to', String(ts))
+      }
+      const page = await api.get<Moment[]>(`/api/web/${wxid}/moments?${params}`)
       if (page.length === 0) {
         setBefore(null)
         return
@@ -35,12 +54,19 @@ export function MomentsView({ wxid }: { wxid: string }) {
   }
 
   useEffect(() => {
+    api
+      .get<MomentAuthor[]>(`/api/web/${wxid}/moments/authors`)
+      .then(setAuthors)
+      .catch(() => undefined)
+  }, [wxid])
+
+  useEffect(() => {
     setMoments([])
     setBefore(null)
     setError('')
     void load(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wxid])
+  }, [wxid, q, author, kind, fromDate, toDate])
 
   return (
     <div
@@ -50,8 +76,71 @@ export function MomentsView({ wxid }: { wxid: string }) {
       }}
       className="h-full overflow-y-auto bg-wx-list pb-4"
     >
-      <div className="sticky top-0 z-10 flex h-11 items-center justify-center border-b border-wx-border bg-wx-page text-[17px] font-medium md:hidden">
-        朋友圈
+      <div className="sticky top-0 z-10 bg-wx-list">
+        <div className="flex h-11 items-center justify-center border-b border-wx-border bg-wx-page text-[17px] font-medium md:hidden">
+          朋友圈
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-wx-border bg-white px-3 py-2">
+          <div className="relative min-w-[160px] flex-1">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-4 w-4 text-wx-hint" />
+            <Input
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder="搜索朋友圈正文，回车"
+              className="h-8 bg-wx-list pl-8"
+            />
+          </div>
+          <select
+            value={author}
+            onChange={(e) => setAuthor(e.target.value)}
+            className="h-8 max-w-[160px] rounded-md border border-wx-border bg-white px-2 text-[12px] outline-none"
+          >
+            <option value="">全部作者</option>
+            {authors.map((item) => (
+              <option key={item.username} value={item.username}>
+                {item.displayName}（{item.postCount}）
+              </option>
+            ))}
+          </select>
+          <select
+            value={kind}
+            onChange={(e) => setKind(e.target.value)}
+            className="h-8 rounded-md border border-wx-border bg-white px-2 text-[12px] outline-none"
+          >
+            <option value="all">全部类型</option>
+            <option value="text">纯文本</option>
+            <option value="image">图片</option>
+            <option value="video">视频</option>
+            <option value="location">位置</option>
+          </select>
+          <input
+            type="date"
+            value={fromDate}
+            onChange={(e) => setFromDate(e.target.value)}
+            className="h-8 rounded-md border border-wx-border bg-white px-1.5 text-[12px] text-wx-text outline-none"
+          />
+          <span className="text-[11px] text-wx-hint">至</span>
+          <input
+            type="date"
+            value={toDate}
+            onChange={(e) => setToDate(e.target.value)}
+            className="h-8 rounded-md border border-wx-border bg-white px-1.5 text-[12px] text-wx-text outline-none"
+          />
+          {q || author || kind !== 'all' || fromDate || toDate ? (
+            <button
+              className="text-[12px] text-wx-link"
+              onClick={() => {
+                setQ('')
+                setAuthor('')
+                setKind('all')
+                setFromDate('')
+                setToDate('')
+              }}
+            >
+              清除筛选
+            </button>
+          ) : null}
+        </div>
       </div>
       {error ? <div className="p-10 text-center text-sm text-wx-hint">{error}</div> : null}
       {!error && moments.length === 0 ? (
@@ -73,16 +162,25 @@ export function MomentsView({ wxid }: { wxid: string }) {
         return (
           <article key={moment.tid} className="mx-2.5 mt-2.5 rounded-lg bg-white p-3.5">
             <div className="mb-2.5 flex items-center gap-2.5">
-              <Avatar
-                name={moment.nickname || moment.userName}
-                seed={moment.userName}
-                src={api.avatarUrl(wxid, moment.userName, moment.avatarMd5)}
-                className="h-9 w-9"
-              />
+              <button
+                title="只看 TA"
+                onClick={() => setAuthor(moment.userName)}
+                className="shrink-0"
+              >
+                <Avatar
+                  name={moment.nickname || moment.userName}
+                  seed={moment.userName}
+                  src={api.avatarUrl(wxid, moment.userName, moment.avatarMd5)}
+                  className="h-9 w-9"
+                />
+              </button>
               <div className="min-w-0">
-                <div className="truncate text-[15px] font-medium text-wx-link">
+                <button
+                  className="block max-w-full truncate text-left text-[15px] font-medium text-wx-link"
+                  onClick={() => setAuthor(moment.userName)}
+                >
                   {moment.nickname || moment.userName}
-                </div>
+                </button>
                 <div className="text-xs text-wx-hint">{fmtMomentTime(moment.createTime)}</div>
               </div>
             </div>
@@ -157,6 +255,13 @@ function MomentText({ text }: { text: string }) {
           {expanded ? '收起' : '全文'}
         </button>
       ) : null}
+      <button
+        title="复制正文"
+        className="ml-2 inline-flex align-middle text-wx-hint hover:text-wx-text"
+        onClick={() => void navigator.clipboard?.writeText(text)}
+      >
+        <Copy className="h-3.5 w-3.5" />
+      </button>
     </div>
   )
 }

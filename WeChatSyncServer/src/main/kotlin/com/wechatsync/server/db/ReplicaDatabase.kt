@@ -49,7 +49,7 @@ class ReplicaDatabase private constructor(
                             if (!isAlreadyExists(e)) log.warn("schema 跳过: {}", e.message)
                         }
                     }
-                    ensureSortSeqIndexes(db)
+                    ensureIndexes(db)
 
                     var applied = 0
                     val seen = querySyncedKeys(db, rows.map { metaKey(it.tableName, it.rowId) })
@@ -75,10 +75,11 @@ class ReplicaDatabase private constructor(
     }
 
     /**
-     * 为含 sort_seq 列的表补表达式索引(消息分页加速):
-     * CREATE INDEX ... ON <table>(COALESCE(sort_seq, create_time * 1000))。
+     * 补齐重建库缺失的索引。客户端 DDL 只带 CREATE TABLE,不带 CREATE INDEX,
+     * 而写入路径按 server_id/local_id 逐行查找;缺索引时每行全表扫描,同步耗时随
+     * 行数平方增长。消息分页仍用 sort_seq 表达式索引。
      */
-    private fun ensureSortSeqIndexes(db: SqlcipherDb) {
+    private fun ensureIndexes(db: SqlcipherDb) {
         val tables = runCatching {
             db.query(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name != '_sync_meta' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'"
@@ -88,13 +89,23 @@ class ReplicaDatabase private constructor(
             val cols = runCatching {
                 db.query("PRAGMA table_info(${quote(table)})").mapNotNull { it["name"] as? String }
             }.getOrDefault(emptyList())
-            if ("sort_seq" !in cols || "create_time" !in cols) continue
-            runCatching {
-                db.exec(
-                    "CREATE INDEX IF NOT EXISTS ${quote("idx_${table}_sort")} ON ${quote(table)}" +
-                        "(COALESCE(sort_seq, create_time * 1000))"
-                )
-            }.onFailure { e -> log.warn("sort_seq 索引建立失败 {}: {}", table, e.message) }
+            if ("sort_seq" in cols && "create_time" in cols) {
+                runCatching {
+                    db.exec(
+                        "CREATE INDEX IF NOT EXISTS ${quote("idx_${table}_sort")} ON ${quote(table)}" +
+                            "(COALESCE(sort_seq, create_time * 1000))"
+                    )
+                }.onFailure { e -> log.warn("sort_seq 索引建立失败 {}: {}", table, e.message) }
+            }
+            for (column in listOf("server_id", "local_id")) {
+                if (column !in cols) continue
+                runCatching {
+                    db.exec(
+                        "CREATE INDEX IF NOT EXISTS ${quote("idx_${table}_$column")} " +
+                            "ON ${quote(table)}(${quote(column)})"
+                    )
+                }.onFailure { e -> log.warn("$column 索引建立失败 {}: {}", table, e.message) }
+            }
         }
     }
 

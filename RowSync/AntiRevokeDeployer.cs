@@ -139,6 +139,13 @@ namespace WeChatSync.RowSync
                         var db = connection.GetDatabase(dbFile);
                         DeployDatabase(db, result);
                     }
+
+                    // 朋友圈库：SnsTimeLine 删除归档（无 local_type 条件；客户端行为不变）
+                    var snsDbPath = Path.Combine(accountDirectory, "db_storage", "sns", "sns.db");
+                    if (File.Exists(snsDbPath))
+                    {
+                        DeploySnsArchive(connection.GetDatabase(snsDbPath), result);
+                    }
                 }
             }
             catch (SqlcipherException)
@@ -218,6 +225,69 @@ namespace WeChatSync.RowSync
                 result.Installed++;
                 result.Tables++;
             }
+        }
+
+        /// <summary>
+        /// 朋友圈防删除：SnsTimeLine 行被微信删除前，整行复制到
+        /// _wcs_sns_timeline_archive（结构克隆 + _wcs_source_rowid + _wcs_deleted_at）。
+        /// 不修改微信行为；行级同步把归档行送到服务器，服务器按 tid 删除主行并保留原文。
+        /// </summary>
+        private void DeploySnsArchive(IntPtr db, AccountDeployResult result)
+        {
+            const string sourceTable = "SnsTimeLine";
+            const string archiveTable = "_wcs_sns_timeline_archive";
+            const string triggerName = "sns_archive_capture_delete";
+
+            var exists = SqlcipherInterop.Query(db,
+                "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='" + sourceTable + "' LIMIT 1");
+            if (exists.Count == 0)
+            {
+                return;
+            }
+
+            var error = SqlcipherInterop.Execute(db,
+                "CREATE TABLE IF NOT EXISTS " + QuoteIdentifier(archiveTable) +
+                " AS SELECT * FROM " + QuoteIdentifier(sourceTable) + " WHERE 0");
+            if (error != null)
+            {
+                result.Failed++;
+                return;
+            }
+            SyncArchiveColumns(db, sourceTable, archiveTable);
+            EnsureArchiveSourceRowId(db, archiveTable, result);
+            var archiveColumns = GetColumnNames(db, archiveTable);
+            if (!archiveColumns.Contains("_wcs_deleted_at", StringComparer.OrdinalIgnoreCase))
+            {
+                SqlcipherInterop.Execute(db,
+                    "ALTER TABLE " + QuoteIdentifier(archiveTable) + " ADD COLUMN _wcs_deleted_at INTEGER");
+            }
+
+            var columns = GetColumnNames(db, sourceTable);
+            if (columns.Count == 0)
+            {
+                result.Failed++;
+                return;
+            }
+            var columnList = string.Join(", ", columns.ConvertAll(QuoteIdentifier));
+            var triggerSql =
+                "DROP TRIGGER IF EXISTS " + QuoteIdentifier(triggerName) + "; " +
+                "CREATE TRIGGER " + QuoteIdentifier(triggerName) +
+                " BEFORE DELETE ON " + QuoteIdentifier(sourceTable) +
+                " FOR EACH ROW BEGIN " +
+                "INSERT INTO " + QuoteIdentifier(archiveTable) +
+                " (_wcs_source_rowid, " + columnList + ", _wcs_deleted_at) " +
+                "SELECT OLD.rowid, " + columnList + ", CAST(strftime('%s','now') AS INTEGER) " +
+                "FROM " + QuoteIdentifier(sourceTable) + " WHERE rowid = OLD.rowid; " +
+                "END";
+            error = SqlcipherInterop.Execute(db, triggerSql);
+            if (error != null)
+            {
+                result.Failed++;
+                return;
+            }
+
+            result.Installed++;
+            result.Tables++;
         }
 
         /// <summary>卸载：删除全部防撤回触发器与归档表（用于回滚）。</summary>

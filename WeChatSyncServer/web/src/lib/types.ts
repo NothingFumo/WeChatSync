@@ -20,6 +20,8 @@ export interface Session {
   avatarMd5?: string | null
   /** 后端按 biz_info.type 分类：订阅号 / 服务号 */
   category?: OfficialCategory
+  lastSenderDisplayName?: string | null
+  draft?: string | null
 }
 
 export interface Message {
@@ -30,9 +32,22 @@ export interface Message {
   sortSeq: number
   isSend: boolean
   sender?: string | null
+  senderDisplayName?: string | null
   content?: string | null
   imageMd5?: string | null
   videoMd5?: string | null
+  kind?: 'text' | 'image' | 'voice' | 'video' | 'emoji' | 'location' | 'card' | 'link' | 'file' | 'quote' | 'system' | 'other'
+  voiceSeconds?: number | null
+  locationName?: string | null
+  locationLat?: number | null
+  locationLng?: number | null
+  cardNickname?: string | null
+  cardUsername?: string | null
+  linkTitle?: string | null
+  linkDesc?: string | null
+  linkUrl?: string | null
+  quoteSender?: string | null
+  quoteText?: string | null
   isRevoke: boolean
   revokeOfServerId?: number | null
   revokeOriginal?: string | null
@@ -47,6 +62,18 @@ export interface Contact {
   username: string
   displayName: string
   localType?: number | null
+  avatarMd5?: string | null
+  remark?: string | null
+  nickname?: string | null
+  alias?: string | null
+  description?: string | null
+}
+
+export interface Profile {
+  wxid: string
+  nickname?: string | null
+  alias?: string | null
+  description?: string | null
   avatarMd5?: string | null
 }
 

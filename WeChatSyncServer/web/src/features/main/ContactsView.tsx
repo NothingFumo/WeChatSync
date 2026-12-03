@@ -42,7 +42,14 @@ export function ContactsView({ wxid }: { wxid: string }) {
             />
             <div className="min-w-0">
               <div className="truncate text-[15px]">{contact.displayName}</div>
-              <div className="truncate text-[12px] text-wx-hint">{contact.username}</div>
+              {contact.alias ? (
+                <div className="truncate text-[12px] text-wx-hint">微信号：{contact.alias}</div>
+              ) : !contact.username.endsWith('@chatroom') ? (
+                <div className="truncate text-[12px] text-wx-hint">{contact.username}</div>
+              ) : null}
+              {contact.description ? (
+                <div className="truncate text-[12px] text-wx-muted">{contact.description}</div>
+              ) : null}
             </div>
           </div>
         ))}

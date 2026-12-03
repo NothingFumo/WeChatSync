@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ChevronLeft, ImageOff, MessagesSquare, Search } from 'lucide-react'
+import { ChevronLeft, ImageOff, MapPin, MessagesSquare, Mic, Search } from 'lucide-react'
 import { api } from '@/lib/api'
 import { extractXmlValue, fmtDay } from '@/lib/format'
 import type { Message, MessagePage, RevokeMode, Session } from '@/lib/types'
@@ -167,15 +167,24 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
         {messages
           .slice()
           .reverse()
-          .map((message) => (
-            <MessageRow
-              key={`${message.localId}-${message.serverId ?? ''}`}
-              message={message}
-              session={session}
-              wxid={wxid}
-              onImage={setLightbox}
-            />
-          ))}
+          .map((message, index, list) => {
+            const prev = index > 0 ? list[index - 1] : null
+            const dayKey = (ts: number) => new Date(ts * 1000).toDateString()
+            const showTime =
+              !prev ||
+              message.createTime - prev.createTime >= 5 * 60 ||
+              dayKey(message.createTime) !== dayKey(prev.createTime)
+            return (
+              <MessageRow
+                key={`${message.localId}-${message.serverId ?? ''}`}
+                message={message}
+                session={session}
+                wxid={wxid}
+                onImage={setLightbox}
+                showTime={showTime}
+              />
+            )
+          })}
       </div>
 
       <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
@@ -188,26 +197,30 @@ interface MessageRowProps {
   session: Session
   wxid: string
   onImage: (src: string) => void
+  showTime?: boolean
 }
 
-function MessageRow({ message, session, wxid, onImage }: MessageRowProps) {
+function MessageRow({ message, session, wxid, onImage, showTime }: MessageRowProps) {
   const mine = message.isSend
   const sender = message.sender ?? '?'
+  const senderName = message.senderDisplayName || sender
 
   return (
     <div className={cn('mb-3.5 flex items-start gap-2', mine && 'flex-row-reverse')}>
       <Avatar
-        name={sender}
+        name={senderName}
         seed={sender}
         src={api.avatarUrl(wxid, mine ? wxid : sender)}
         className="h-[38px] w-[38px] text-[15px]"
       />
       <div className={cn('min-w-0 max-w-[66%]', mine && 'items-end text-right')}>
-        {!mine && sender !== session.username ? (
-          <div className="mb-1 px-1 text-left text-xs text-wx-muted">{sender}</div>
+        {!mine && senderName !== session.username ? (
+          <div className="mb-1 px-1 text-left text-xs text-wx-muted">{senderName}</div>
         ) : null}
         <MessageBody message={message} session={session} wxid={wxid} mine={mine} onImage={onImage} />
-        <div className="mt-1 px-1 text-[11px] text-wx-hint">{fmtDay(message.createTime)}</div>
+        {showTime ? (
+          <div className="mt-1 px-1 text-[11px] text-wx-hint">{fmtDay(message.createTime)}</div>
+        ) : null}
       </div>
     </div>
   )
@@ -240,11 +253,13 @@ function MessageBody({ message, session, wxid, mine, onImage }: MessageBodyProps
     )
   }
 
-  if (message.localType === 1) {
+  const kind = message.kind ?? inferKind(message)
+
+  if (kind === 'text') {
     return <div className={bubble}>{message.content ?? ''}</div>
   }
 
-  if (message.localType === 3 && message.imageMd5) {
+  if (kind === 'image' && message.imageMd5) {
     const src = api.mediaUrl(
       `/api/web/${wxid}/image?session=${encodeURIComponent(session.username)}&md5=${message.imageMd5}&t=${message.createTime}`,
     )
@@ -258,7 +273,7 @@ function MessageBody({ message, session, wxid, mine, onImage }: MessageBodyProps
     )
   }
 
-  if (message.localType === 43 && message.videoMd5) {
+  if (kind === 'video' && message.videoMd5) {
     const src = api.mediaUrl(
       `/api/web/${wxid}/video?md5=${message.videoMd5}&t=${message.createTime}`,
     )
@@ -269,19 +284,81 @@ function MessageBody({ message, session, wxid, mine, onImage }: MessageBodyProps
     )
   }
 
-  if (message.localType === 49) {
-    const title = extractXmlValue(message.content, 'title')
-    const description = extractXmlValue(message.content, 'des') ?? extractXmlValue(message.content, 'description')
+  if (kind === 'voice') {
     return (
       <div className={bubble}>
-        {title ? <div className="mb-1 font-medium text-wx-link">{title}</div> : null}
-        {description ? <div className="text-[13px] text-wx-muted">{description}</div> : null}
-        {!title && !description ? <span>[链接]</span> : null}
+        <Mic className="mr-1 inline h-4 w-4" />
+        语音{message.voiceSeconds ? ` ${message.voiceSeconds}″` : ''}
       </div>
     )
   }
 
-  if (message.localType === 10000 || message.localType === 10002) {
+  if (kind === 'emoji') {
+    return <div className={bubble}>[表情]</div>
+  }
+
+  if (kind === 'location') {
+    return (
+      <div className={bubble}>
+        <MapPin className="mr-1 inline h-4 w-4 text-wx-link" />
+        <span className="text-wx-link">{message.locationName || '位置'}</span>
+        {typeof message.locationLat === 'number' && typeof message.locationLng === 'number' ? (
+          <div className="mt-0.5 text-[11px] text-wx-hint">
+            {message.locationLat.toFixed(5)}, {message.locationLng.toFixed(5)}
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (kind === 'card') {
+    return (
+      <div className={bubble}>
+        <div className="font-medium text-wx-link">{message.cardNickname || '名片'}</div>
+        {message.cardUsername ? (
+          <div className="mt-0.5 text-[12px] text-wx-hint">{message.cardUsername}</div>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (kind === 'quote') {
+    return (
+      <div className={bubble}>
+        <div className="mb-1 border-l-2 border-wx-border pl-2 text-[13px] text-wx-muted">
+          {message.quoteSender ? (
+            <span className="text-wx-link">{message.quoteSender}：</span>
+          ) : null}
+          {message.quoteText ?? '[消息]'}
+        </div>
+        <div className="whitespace-pre-wrap break-words">
+          {message.linkTitle ?? (message.content && !message.content.includes('<') ? message.content : '')}
+        </div>
+      </div>
+    )
+  }
+
+  if (kind === 'link') {
+    const title = message.linkTitle ?? ''
+    return (
+      <div className={bubble}>
+        {title ? <div className="mb-1 font-medium text-wx-link">{title}</div> : null}
+        {message.linkDesc ? <div className="text-[13px] text-wx-muted">{message.linkDesc}</div> : null}
+        {!title && !message.linkDesc ? <span>[链接]</span> : null}
+      </div>
+    )
+  }
+
+  if (kind === 'file') {
+    return (
+      <div className={bubble}>
+        <div className="font-medium text-wx-link">{message.linkTitle ?? '文件'}</div>
+        <div className="mt-0.5 text-[11px] text-wx-hint">[文件]</div>
+      </div>
+    )
+  }
+
+  if (kind === 'system') {
     return (
       <div className="my-2 whitespace-pre-wrap break-words rounded bg-black/5 px-2 py-1 text-center text-[13px] text-wx-muted">
         {extractXmlValue(message.content, 'replacemsg') ?? message.content ?? ''}
@@ -289,13 +366,36 @@ function MessageBody({ message, session, wxid, mine, onImage }: MessageBodyProps
     )
   }
 
-  if (message.content && message.content.trim()) {
-    return <div className={bubble}>{message.content.slice(0, 300)}</div>
-  }
-
   return (
     <div className={bubble}>
-      <ImageOff className="mr-1 inline h-4 w-4" />[消息]
+      <ImageOff className="mr-1 inline h-4 w-4" />[暂不支持的消息类型]
     </div>
   )
+}
+
+function inferKind(message: Message): string {
+  if (message.kind) return message.kind
+  switch (message.localType) {
+    case 1:
+      return 'text'
+    case 3:
+      return 'image'
+    case 34:
+      return 'voice'
+    case 42:
+      return 'card'
+    case 43:
+      return 'video'
+    case 47:
+      return 'emoji'
+    case 48:
+      return 'location'
+    case 49:
+      return 'link'
+    case 10000:
+    case 10002:
+      return 'system'
+    default:
+      return 'other'
+  }
 }

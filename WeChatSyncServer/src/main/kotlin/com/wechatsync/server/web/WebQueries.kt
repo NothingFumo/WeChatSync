@@ -32,6 +32,8 @@ data class SessionDto(
     val avatarMd5: String?,
     /** 公众号分类：`subscription`(订阅号) / `service`(服务号)；非公众号为 null。 */
     val category: String? = null,
+    val lastSenderDisplayName: String? = null,
+    val draft: String? = null,
 )
 
 @Serializable
@@ -39,13 +41,27 @@ data class MessageDto(
     val localId: Long,
     val serverId: Long?,
     val localType: Int,
+    /** 用户可见类型：text/image/voice/video/emoji/location/card/link/file/quote/system/other。 */
+    val kind: String = "text",
     val createTime: Long,
     val sortSeq: Long,
     val isSend: Boolean,
     val sender: String?,
+    val senderDisplayName: String? = null,
     val content: String?,
     val imageMd5: String?,
     val videoMd5: String?,
+    val voiceSeconds: Int? = null,
+    val locationName: String? = null,
+    val locationLat: Double? = null,
+    val locationLng: Double? = null,
+    val cardNickname: String? = null,
+    val cardUsername: String? = null,
+    val linkTitle: String? = null,
+    val linkDesc: String? = null,
+    val linkUrl: String? = null,
+    val quoteSender: String? = null,
+    val quoteText: String? = null,
     val isRevoke: Boolean,
     val revokeOfServerId: Long?,
     val revokeOriginal: String?,
@@ -55,11 +71,24 @@ data class MessageDto(
 data class MessagePage(val messages: List<MessageDto>, val nextBefore: Long?)
 
 @Serializable
+data class ProfileDto(
+    val wxid: String,
+    val nickname: String? = null,
+    val alias: String? = null,
+    val description: String? = null,
+    val avatarMd5: String? = null,
+)
+
+@Serializable
 data class ContactDto(
     val username: String,
     val displayName: String,
     val localType: Int?,
     val avatarMd5: String?,
+    val remark: String? = null,
+    val nickname: String? = null,
+    val alias: String? = null,
+    val description: String? = null,
 )
 
 @Serializable
@@ -149,6 +178,26 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         }
     }
 
+    /** 当前账号自身资料（contact 表中 username = wxid 的 self 行）。 */
+    fun profile(wxid: String): ProfileDto {
+        val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db")
+        val row = db?.use { conn ->
+            runCatching {
+                conn.queryOne(
+                    "SELECT nick_name, alias, description, head_img_md5 FROM contact WHERE username = ? LIMIT 1",
+                    listOf(wxid),
+                )
+            }.getOrNull()
+        }
+        return ProfileDto(
+            wxid = wxid,
+            nickname = (row?.get("nick_name") as? String)?.takeIf { it.isNotBlank() },
+            alias = (row?.get("alias") as? String)?.takeIf { it.isNotBlank() },
+            description = (row?.get("description") as? String)?.takeIf { it.isNotBlank() },
+            avatarMd5 = (row?.get("head_img_md5") as? String)?.takeIf { it.isNotBlank() },
+        )
+    }
+
     // ---- 会话 ----
 
     fun sessions(wxid: String): List<SessionDto> {
@@ -158,7 +207,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             runCatching {
                 conn.query(
                     """SELECT username, type, unread_count, summary, last_timestamp,
-                              sort_timestamp, last_msg_type
+                              sort_timestamp, last_msg_type, last_sender_display_name, draft
                        FROM SessionTable
                        WHERE is_hidden IS NULL OR is_hidden != 1
                        ORDER BY COALESCE(sort_timestamp, 0) DESC"""
@@ -175,6 +224,8 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         lastMsgType = (row["last_msg_type"] as? Number)?.toInt(),
                         unreadCount = (row["unread_count"] as? Number)?.toInt(),
                         avatarMd5 = meta?.avatarMd5,
+                        lastSenderDisplayName = (row["last_sender_display_name"] as? String)?.takeIf { it.isNotBlank() },
+                        draft = (row["draft"] as? String)?.takeIf { it.isNotBlank() },
                         category = when {
                             username == "brandsessionholder" -> "subscription"
                             username == "brandservicesessionholder" -> "service"
@@ -238,6 +289,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
     ): MessagePage {
         val table = "Msg_${md5Hex(session)}"
         val myRowId = myRowId(wxid)
+        val contactMap = contactMeta(wxid)
         val perDb = mutableListOf<List<MessageDto>>()
         val revokeRefs = mutableListOf<Pair<MessageDto, Long>>()
 
@@ -255,7 +307,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 }
                 val params = if (before != null) listOf(before, limit) else listOf(limit)
                 val dbRows = runCatching {
-                    c.query(sql, params).mapNotNull { row -> rowToMessage(row, myRowId, table, c) }
+                    c.query(sql, params).mapNotNull { row -> rowToMessage(row, myRowId, table, c, contactMap) }
                 }.onFailure { e -> log.warn("消息查询失败 {}: {}", table, e.message) }.getOrDefault(emptyList())
                 for (dto in dbRows) {
                     if (dto.isRevoke && dto.revokeOfServerId != null) revokeRefs += dto to dto.revokeOfServerId
@@ -311,30 +363,71 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         myRowId: Long?,
         table: String,
         conn: ReplicaHandle,
+        contactMap: Map<String, ContactMeta>,
     ): MessageDto? {
         val localType = (row["local_type"] as? Number)?.toInt() ?: 0
-        val content = decodeContent(row["message_content"], row["WCDB_CT_message_content"])
+        val rawContent = decodeContent(row["message_content"], row["WCDB_CT_message_content"])
         val createTime = (row["create_time"] as? Number)?.toLong() ?: 0L
         val sortSeq = (row["sort_seq"] as? Number)?.toLong()?.takeIf { it > 0 } ?: (createTime * 1000)
         val senderRowId = (row["real_sender_id"] as? Number)?.toLong()
         val sender = senderRowId?.let { userNameById(conn, it) }
         val isSend = senderRowId != null && senderRowId == myRowId
+        // 微信 4.x 群消息正文带 "发送者:\n" 前缀；剥离后才是用户可见内容
+        val content = stripSenderPrefix(rawContent, sender)
+        val senderDisplayName = sender?.let { contactMap[it]?.name } ?: sender
 
         val isRevoke = (localType == 10000 || localType == 10002) &&
             content != null && XmlParse.isRevokeMessage(content)
         val revokeServerId = if (isRevoke && content != null) XmlParse.revokeServerId(content) else null
+        val xml = content ?: ""
+        val quote = if (localType == 49) XmlParse.messageQuote(xml) else null
+        val appType = if (localType == 49) XmlParse.appType(xml) else null
+        val kind = when (localType) {
+            1 -> "text"
+            3 -> "image"
+            34 -> "voice"
+            42 -> "card"
+            43 -> "video"
+            47 -> "emoji"
+            48 -> "location"
+            49 -> when {
+                quote != null -> "quote"
+                appType == 6 -> "file"
+                appType == 42 -> "card"
+                else -> "link"
+            }
+            10000, 10002 -> "system"
+            else -> "other"
+        }
+        val location = if (localType == 48) XmlParse.messageLocation(xml) else null
+        val card = if (kind == "card") XmlParse.messageCard(xml) else null
 
         return MessageDto(
             localId = (row["local_id"] as? Number)?.toLong() ?: 0L,
             serverId = (row["server_id"] as? Number)?.toLong(),
             localType = localType,
+            kind = kind,
             createTime = createTime,
             sortSeq = sortSeq,
             isSend = isSend,
             sender = sender,
+            senderDisplayName = senderDisplayName,
             content = content,
-            imageMd5 = if (localType == 3) XmlParse.md5(content ?: "") else null,
-            videoMd5 = if (localType == 43) XmlParse.md5(content ?: "") else null,
+            imageMd5 = if (localType == 3) XmlParse.md5(xml) else null,
+            videoMd5 = if (localType == 43) XmlParse.md5(xml) else null,
+            voiceSeconds = if (localType == 34) XmlParse.voiceSeconds(xml) else null,
+            locationName = location?.name,
+            locationLat = location?.latitude,
+            locationLng = location?.longitude,
+            cardNickname = card?.nickname,
+            cardUsername = card?.username,
+            linkTitle = if (kind in setOf("link", "file", "quote")) XmlParse.value(xml, "title") else null,
+            linkDesc = if (kind in setOf("link", "file")) {
+                XmlParse.value(xml, "des") ?: XmlParse.value(xml, "description")
+            } else null,
+            linkUrl = if (kind == "link") XmlParse.value(xml, "url") else null,
+            quoteSender = quote?.sender,
+            quoteText = quote?.text,
             isRevoke = isRevoke,
             revokeOfServerId = revokeServerId,
             revokeOriginal = null,
@@ -362,6 +455,17 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             cursor[best]++
         }
         return result
+    }
+
+    private val senderPrefix = Regex("""^([^:\n]{1,64}):\n""")
+
+    /** 群消息前缀 `发送者:\n` 剥离；前缀与发送者不一致时保留原文。 */
+    private fun stripSenderPrefix(content: String?, sender: String?): String? {
+        if (content == null) return null
+        val match = senderPrefix.find(content) ?: return content
+        val prefix = match.groupValues[1]
+        if (sender != null && prefix != sender) return content
+        return content.substring(match.range.last + 1).ifEmpty { content }
     }
 
     private fun renderOriginal(localType: Int, content: String?): String {
@@ -543,7 +647,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         listOf(localId),
                     )
                 }.getOrNull()
-                if (row != null) return rowToMessage(row, myRowId, table, c)
+                if (row != null) return rowToMessage(row, myRowId, table, c, contactMeta(wxid))
             }
         }
         if (!includeRevoked) return null
@@ -559,7 +663,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         listOf(localId),
                     )
                 }.getOrNull()
-                if (row != null) return rowToMessage(row, myRowId, table, c)
+                if (row != null) return rowToMessage(row, myRowId, table, c, contactMeta(wxid))
             }
         }
         return null
@@ -613,7 +717,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         return db.use { conn ->
             runCatching {
                 conn.query(
-                    """SELECT username, local_type, remark, nick_name, head_img_md5
+                    """SELECT username, local_type, remark, nick_name, alias, description, head_img_md5
                        FROM contact
                        WHERE username IS NOT NULL AND (delete_flag IS NULL OR delete_flag = 0)
                        ORDER BY COALESCE(NULLIF(remark,''), nick_name, username) COLLATE NOCASE"""
@@ -621,9 +725,10 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     val username = row["username"] as? String ?: return@mapNotNull null
                     val remark = row["remark"] as? String
                     val nick = row["nick_name"] as? String
+                    val fallback = if (username.endsWith("@chatroom", ignoreCase = true)) "群聊" else username
                     ContactDto(
                         username = username,
-                        displayName = remark?.takeIf { it.isNotBlank() } ?: nick ?: username,
+                        displayName = remark?.takeIf { it.isNotBlank() } ?: nick?.takeIf { it.isNotBlank() } ?: fallback,
                         localType = (row["local_type"] as? Number)?.toInt(),
                         avatarMd5 = row["head_img_md5"] as? String,
                     )

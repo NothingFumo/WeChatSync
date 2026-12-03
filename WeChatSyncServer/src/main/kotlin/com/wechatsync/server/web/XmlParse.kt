@@ -168,6 +168,99 @@ object XmlParse {
         )
     }
 
+    /** 位置消息：`<location x=".." y=".." poiname=".." label=".."/>`，取名称与经纬度。 */
+    data class MessageLocation(val name: String?, val latitude: Double?, val longitude: Double?)
+
+    fun messageLocation(xml: String): MessageLocation? {
+        val attrs = Regex("""<location\b([^>]*)/?>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1) ?: return null
+        val name = attributeValue(attrs, "poiname")
+            ?: attributeValue(attrs, "label")
+            ?: attributeValue(attrs, "name")
+        val latitude = (attributeValue(attrs, "x") ?: attributeValue(attrs, "latitude"))?.toDoubleOrNull()
+        val longitude = (attributeValue(attrs, "y") ?: attributeValue(attrs, "longitude"))?.toDoubleOrNull()
+        if (name.isNullOrBlank() && latitude == null && longitude == null) return null
+        return MessageLocation(name?.takeIf { it.isNotBlank() }, latitude, longitude)
+    }
+
+    /** 语音消息时长（秒）：`<voicemsg length="毫秒"/>` 或 `<voice length="毫秒"/>`。 */
+    fun voiceSeconds(xml: String): Int? {
+        val attrs = Regex("""<voicemsg\b([^>]*)/?>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1)
+            ?: Regex("""<voice\b([^>]*)/?>""", RegexOption.IGNORE_CASE).find(xml)?.groupValues?.get(1)
+            ?: return null
+        val millis = attributeValue(attrs, "length")?.toLongOrNull()
+            ?: attributeValue(attrs, "voicelength")?.toLongOrNull()
+            ?: return null
+        if (millis <= 0) return null
+        return ((millis + 999) / 1000).toInt()
+    }
+
+    /** 引用回复：`<refermsg><displayname>..</displayname><content>..</content></refermsg>`。 */
+    data class MessageQuote(val sender: String?, val text: String?)
+
+    fun messageQuote(xml: String): MessageQuote? {
+        val body = Regex("""<refermsg>([\s\S]*?)</refermsg>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1) ?: return null
+        val sender = cleanQuoteSender(value(body, "displayname") ?: value(body, "fromusr"))
+        val text = summarizeQuoteText(value(body, "content") ?: value(body, "title"))
+        if (sender.isNullOrBlank() && text.isNullOrBlank()) return null
+        return MessageQuote(sender, text)
+    }
+
+    /** 引用发送者常见形态 `昵称: wxid_xxx`，只保留昵称。 */
+    private fun cleanQuoteSender(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+        val idx = trimmed.indexOf(": wxid_")
+        if (idx > 0) return trimmed.substring(0, idx).trim().takeIf { it.isNotBlank() }
+        val cleaned = Regex("""^(.*?):\s*wxid_[A-Za-z0-9_-]+$""", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.get(1)?.trim()
+        return (cleaned ?: trimmed).takeIf { it.isNotBlank() }
+    }
+
+    /** 被引用消息可能是媒体/XML，摘要成用户可见文字而非原始 XML。 */
+    private fun summarizeQuoteText(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val decoded = raw
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'")
+            .replace("&amp;", "&")
+        if (!decoded.contains("<")) return raw.take(200)
+        return when {
+            decoded.contains("<img", ignoreCase = true) -> "[图片]"
+            decoded.contains("<emoji", ignoreCase = true) -> "[表情]"
+            decoded.contains("<voicemsg", ignoreCase = true) || decoded.contains("<voice", ignoreCase = true) -> "[语音]"
+            decoded.contains("<videomsg", ignoreCase = true) || decoded.contains("<video", ignoreCase = true) -> "[视频]"
+            decoded.contains("<location", ignoreCase = true) -> "[位置]"
+            decoded.contains("<appmsg", ignoreCase = true) -> value(decoded, "title") ?: "[链接]"
+            else -> decoded.replace(Regex("<[^>]+>"), "").trim().take(200).ifBlank { "[消息]" }
+        }
+    }
+
+    /** 名片消息：`<appmsg><type>42</type><title>昵称</title><des>微信号</des>`。 */
+    data class MessageCard(val nickname: String?, val username: String?)
+
+    fun messageCard(xml: String): MessageCard? {
+        val type = value(xml, "type")
+        if (type == "42") {
+            val nickname = value(xml, "title")
+            val username = value(xml, "des")
+            if (!nickname.isNullOrBlank() || !username.isNullOrBlank()) {
+                return MessageCard(nickname?.takeIf { it.isNotBlank() }, username?.takeIf { it.isNotBlank() })
+            }
+        }
+        val attrs = Regex("""<card\b([^>]*)/?>""", RegexOption.IGNORE_CASE)
+            .find(xml)?.groupValues?.get(1) ?: return null
+        val nickname = attributeValue(attrs, "nickname")
+        val username = attributeValue(attrs, "username")
+        if (nickname.isNullOrBlank() && username.isNullOrBlank()) return null
+        return MessageCard(nickname?.takeIf { it.isNotBlank() }, username?.takeIf { it.isNotBlank() })
+    }
+
+    /** 应用消息子类型（`<appmsg><type>..</type>`）：5=链接、6=文件、42=名片、57=引用。 */
+    fun appType(xml: String): Int? = value(xml, "type")?.toIntOrNull()
+
     private fun attributeValue(attrs: String, name: String): String? =
         Regex("""\b$name\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
             .find(attrs)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }

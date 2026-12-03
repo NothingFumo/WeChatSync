@@ -62,6 +62,10 @@ data class MomentDto(
     /** 发布时间(秒)。tid 高 41 位为毫秒时间戳：`tid ushr 23`。 */
     val createTime: Long,
     val userName: String,
+    /** 发布者昵称（朋友圈 XML 内的 nickname），缺失为 null。 */
+    val nickname: String?,
+    /** 发布者头像 md5（contact.head_img_md5），缺失为 null。 */
+    val avatarMd5: String?,
     val text: String?,
     val urls: List<String>,
 )
@@ -74,6 +78,7 @@ data class MomentDto(
 class WebQueries(private val layout: StorageLayout, private val replicaStore: ReplicaStore) {
     private val log = org.slf4j.LoggerFactory.getLogger("WebQueries")
     private val keyReader = KeyReader(layout)
+    private val nicknameRegex = Regex("<nickname>([^<]*)</nickname>")
 
     fun accounts(): List<AccountInfo> {
         val dir = layout.accountsDir
@@ -120,7 +125,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         sortTimestamp = (row["sort_timestamp"] as? Number)?.toLong(),
                         lastMsgType = (row["last_msg_type"] as? Number)?.toInt(),
                         unreadCount = (row["unread_count"] as? Number)?.toInt(),
-                        avatarMd5 = null,
+                        avatarMd5 = meta?.avatarMd5,
                         category = when {
                             username == "brandsessionholder" -> "subscription"
                             username == "brandservicesessionholder" -> "service"
@@ -132,9 +137,9 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         }
     }
 
-    private data class ContactMeta(val name: String, val category: String?)
+    private data class ContactMeta(val name: String, val category: String?, val avatarMd5: String?)
 
-    /** 联系人显示名 + 公众号分类（biz_info.type：1=服务号，其余=订阅号）。 */
+    /** 联系人显示名 + 公众号分类（biz_info.type：1=服务号，其余=订阅号）+ 头像 md5。 */
     private fun contactMeta(wxid: String): Map<String, ContactMeta> {
         val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db") ?: return emptyMap()
         return db.use { conn ->
@@ -142,6 +147,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 conn.query(
                     """SELECT c.username,
                               COALESCE(NULLIF(c.remark,''), NULLIF(c.nick_name,''), c.username) AS name,
+                              c.head_img_md5 AS avatar_md5,
                               b.type AS biz_type
                        FROM contact c LEFT JOIN biz_info b ON b.username = c.username"""
                 ).mapNotNull { row ->
@@ -152,7 +158,11 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         bizType == 1 -> "service"
                         else -> "subscription"
                     }
-                    u to ContactMeta(row["name"] as? String ?: u, category)
+                    u to ContactMeta(
+                        row["name"] as? String ?: u,
+                        category,
+                        (row["avatar_md5"] as? String)?.takeIf { it.isNotBlank() },
+                    )
                 }.toMap()
             }.getOrDefault(emptyMap())
         }
@@ -577,6 +587,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
 
     fun moments(wxid: String, before: Long?, limit: Int): List<MomentDto> {
         val db = replicaStore.openRead(wxid, "db_storage/sns/sns.db") ?: return emptyList()
+        val contacts = contactMeta(wxid)
         return db.use { conn ->
             runCatching {
                 val sql = buildString {
@@ -588,10 +599,16 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 conn.query(sql, params).mapNotNull { row ->
                     val content = row["content"] as? String
                     val tid = (row["tid"] as? Number)?.toLong() ?: 0L
+                    val userName = row["user_name"] as? String ?: ""
+                    val contactName = contacts[userName]?.name?.takeIf { it != userName }
+                    val xmlNickname = content?.let { nicknameRegex.find(it)?.groupValues?.get(1) }
+                        ?.takeIf { it.isNotBlank() }
                     MomentDto(
                         tid = tid,
                         createTime = (tid ushr 23) / 1000,
-                        userName = row["user_name"] as? String ?: "",
+                        userName = userName,
+                        nickname = contactName ?: xmlNickname,
+                        avatarMd5 = contacts[userName]?.avatarMd5,
                         text = content?.let { XmlParse.momentText(it) },
                         urls = content?.let { XmlParse.momentUrls(it) } ?: emptyList(),
                     )
@@ -642,6 +659,26 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             if (Files.isRegularFile(p)) return p
         }
         return null
+    }
+
+    /**
+     * 头像字节：优先 head_image.db 的 image_buffer（按 username，来自行级同步的 BLOB），
+     * 回退 temp/head_image 下的缓存文件（按 md5）。
+     */
+    fun avatarBytes(wxid: String, username: String?, md5: String?): ByteArray? {
+        if (!username.isNullOrBlank()) {
+            replicaStore.openRead(wxid, "db_storage/head_image/head_image.db")?.use { conn ->
+                val blob = runCatching {
+                    conn.queryOne(
+                        "SELECT image_buffer FROM head_image WHERE username = ? LIMIT 1",
+                        listOf(username),
+                    )?.get("image_buffer") as? ByteArray
+                }.getOrNull()
+                if (blob != null && blob.isNotEmpty()) return blob
+            }
+        }
+        val file = resolveAvatar(wxid, md5) ?: return null
+        return runCatching { Files.readAllBytes(file) }.getOrNull()
     }
 
     private fun scanForDat(root: Path, md5: String): Path? {

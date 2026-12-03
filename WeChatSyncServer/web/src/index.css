@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+@theme {
+  --color-wx-green: #07c160;
+  --color-wx-green-dark: #06ad56;
+  --color-wx-page: #ededed;
+  --color-wx-list: #f7f7f7;
+  --color-wx-text: #191919;
+  --color-wx-muted: #888888;
+  --color-wx-hint: #b2b2b2;
+  --color-wx-border: #e5e5e5;
+  --color-wx-bubble: #95ec69;
+  --color-wx-surface: #ffffff;
+  --color-wx-hover: #f2f2f2;
+  --color-wx-danger: #fa5151;
+  --color-wx-link: #576b95;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue",
+    "Microsoft YaHei", sans-serif;
+  background: var(--color-wx-page);
+  color: var(--color-wx-text);
+  font-size: 16px;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}
+
+/* 细滚动条，保持微信桌面端观感 */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #d0d0d0;
+  border-radius: 3px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}

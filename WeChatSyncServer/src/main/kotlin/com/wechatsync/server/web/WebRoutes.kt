@@ -224,19 +224,19 @@ fun Route.webRoutes(
 
         get("/{wxid}/avatar") {
             val wxid = call.parameters["wxid"] ?: ""
+            val user = call.request.queryParameters["user"]?.trim()
             val md5 = call.request.queryParameters["md5"]
-            val file = queries.resolveAvatar(wxid, md5)
+            if (user.isNullOrEmpty() && md5.isNullOrEmpty()) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 user/md5"))
+                return@get
+            }
+            val avatarBytes = queries.avatarBytes(wxid, user, md5)
                 ?: run {
                     call.respond(HttpStatusCode.NotFound, ErrorResponse("头像未找到"))
                     return@get
                 }
             call.response.headers.append("Cache-Control", "public, max-age=86400")
-            val avatarBytes = runCatching { Files.readAllBytes(file) }.getOrNull()
-            if (avatarBytes == null) {
-                call.respond(HttpStatusCode.NotFound, ErrorResponse("头像读取失败"))
-                return@get
-            }
-            call.respondBytes(avatarBytes, ContentType.Image.JPEG)
+            call.respondBytes(avatarBytes, detectImageType(avatarBytes) ?: ContentType.Image.JPEG)
         }
     }
 }

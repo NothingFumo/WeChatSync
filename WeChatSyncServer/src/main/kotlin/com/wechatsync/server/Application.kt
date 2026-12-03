@@ -110,7 +110,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
                 return@post
             }
             val verified = try {
-                body != null && auth.verifyPassword(body.password)
+                body != null && auth.verifyCredentials(body.username, body.password)
             } finally {
                 passwordHashSlots.release()
             }
@@ -124,17 +124,23 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
                 return@post
             }
             loginAttempts.remove(ip)
-            call.respond(LoginResponse(auth.createSession()))
+            val ttl = if (body?.remember == true) {
+                AdminAuth.REMEMBER_SESSION_TTL_SECONDS
+            } else {
+                AdminAuth.DEFAULT_SESSION_TTL_SECONDS
+            }
+            appendSessionCookie(call, auth.createSession(ttl), ttl)
+            call.respond(OkResponse(true))
         }
 
         post("/api/web/logout") {
-            call.request.header("Authorization")?.removePrefix("Bearer ")?.let { auth.revokeSession(it) }
+            appendSessionCookie(call, "", 0)
             call.respond(OkResponse(true))
         }
 
         post("/api/web/setup") {
             val body = runCatching { call.receive<SetupRequest>() }.getOrNull()
-            if (body == null || !auth.setupPassword(body.setupToken, body.password)) {
+            if (body == null || !auth.setupPassword(body.setupToken, body.username, body.password)) {
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("setup token 无效或密码过短"))
                 return@post
             }
@@ -142,7 +148,14 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         }
 
         get("/api/web/status") {
-            call.respond(StatusResponse(passwordSet = auth.isPasswordSet))
+            val token = call.request.cookies["wcs_session"]
+                ?: call.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
+            call.respond(
+                StatusResponse(
+                    passwordSet = auth.isPasswordSet,
+                    authenticated = token != null && auth.validateSession(token),
+                )
+            )
         }
 
                 // ---- 同步 API(Bearer 保护):手动拦截,行为直白 ----
@@ -177,19 +190,29 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
 }
 
 @Serializable
-data class LoginRequest(val password: String)
+data class LoginRequest(val username: String = "admin", val password: String, val remember: Boolean = false)
 
 @Serializable
-data class SetupRequest(val setupToken: String, val password: String)
+data class SetupRequest(val setupToken: String, val username: String = "admin", val password: String)
 
 @Serializable
-data class StatusResponse(val passwordSet: Boolean)
-
-@Serializable
-data class LoginResponse(val token: String)
+data class StatusResponse(val passwordSet: Boolean, val authenticated: Boolean = false)
 
 @Serializable
 data class OkResponse(val ok: Boolean)
+
+/** 写入 HttpOnly 会话 cookie；SameSite=Lax，HTTPS 下附加 Secure。 */
+private fun appendSessionCookie(
+    call: io.ktor.server.application.ApplicationCall,
+    token: String,
+    maxAgeSeconds: Long,
+) {
+    val secure = if (call.request.local.scheme == "https") "; Secure" else ""
+    call.response.headers.append(
+        "Set-Cookie",
+        "wcs_session=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$maxAgeSeconds$secure",
+    )
+}
 
 /** 登录失败计数与锁定(按 IP,内存态) */
 data class LoginAttempt(var count: Int, var lockedUntil: Long, var lastAccess: Long)

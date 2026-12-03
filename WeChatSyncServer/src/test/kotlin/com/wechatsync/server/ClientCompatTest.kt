@@ -266,17 +266,17 @@ class ClientCompatTest {
         val setupToken = ServerConfig.load(mapOf("WECHATSYNC_DATA_DIR" to cfg.dataDir.toString())).setupToken!!
         client.post("/api/web/setup") {
             contentType(ContentType.Application.Json)
-            setBody("""{"setupToken":"$setupToken","password":"test12345"}""")
+            setBody("""{"setupToken":"$setupToken","username":"admin","password":"test12345"}""")
         }
         val login = client.post("/api/web/login") {
             contentType(ContentType.Application.Json)
-            setBody("""{"password":"test12345"}""")
+            setBody("""{"username":"admin","password":"test12345"}""")
         }
-        val token = kotlinx.serialization.json.Json.parseToJsonElement(login.bodyAsText()).jsonObject["token"]!!.jsonPrimitive.content
+        val cookie = login.headers["Set-Cookie"]!!.substringBefore(";")
 
         // 会话消息查询(需先同步 session.db 才会出现在会话列表;直接查消息)
         val msgResp = client.get("/api/web/wxid_c_web/messages?session=wxid_friend_abc&limit=10") {
-            header("Authorization", "Bearer $token")
+            header("Cookie", cookie)
         }
         assertEquals(HttpStatusCode.OK, msgResp.status, diag)
         val body = msgResp.bodyAsText()
@@ -284,7 +284,7 @@ class ClientCompatTest {
         assertTrue(body.contains("\"revokeOriginal\":null"), "默认原样模式不返回原文: $body")
 
         val origResp = client.get("/api/web/wxid_c_web/messages?session=wxid_friend_abc&limit=10&revoke=original") {
-            header("Authorization", "Bearer $token")
+            header("Cookie", cookie)
         }
         assertEquals(HttpStatusCode.OK, origResp.status, diag)
         val origBody = origResp.bodyAsText()

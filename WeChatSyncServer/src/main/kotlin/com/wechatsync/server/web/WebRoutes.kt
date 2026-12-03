@@ -70,6 +70,8 @@ fun Route.webRoutes(
                     finish()
                 } else {
                     val token = context.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: context.request.cookies["wcs_session"]
                         ?: context.request.queryParameters["token"]
                     if (token == null || !auth.validateSession(token)) {
                         context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未登录"))

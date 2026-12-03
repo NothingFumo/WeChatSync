@@ -11,7 +11,13 @@ import java.util.Locale
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class AccountInfo(val wxid: String, val hasKeys: Boolean, val sessionCount: Int)
+data class AccountInfo(
+    val wxid: String,
+    val hasKeys: Boolean,
+    val sessionCount: Int,
+    val nickname: String? = null,
+    val avatarMd5: String? = null,
+)
 
 @Serializable
 data class SessionDto(
@@ -114,15 +120,33 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     .map { it.fileName.toString() }
                     .sorted()
                     .map { wxid ->
+                        val self = accountSelf(wxid)
                         AccountInfo(
                             wxid = wxid,
                             hasKeys = Files.isDirectory(layout.keysDir(wxid)) &&
                                 Files.list(layout.keysDir(wxid)).use { st -> st.findAny().isPresent },
                             sessionCount = runCatching { sessions(wxid).size }.getOrDefault(0),
+                            nickname = self.first,
+                            avatarMd5 = self.second,
                         )
                     }.toList()
             }
         }.getOrDefault(emptyList())
+    }
+
+    /** 账号自身的昵称与头像 md5（contact 表中 username = wxid 的 self 行）。 */
+    private fun accountSelf(wxid: String): Pair<String?, String?> {
+        val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db") ?: return null to null
+        return db.use { conn ->
+            runCatching {
+                val row = conn.queryOne(
+                    "SELECT nick_name, head_img_md5 FROM contact WHERE username = ? LIMIT 1",
+                    listOf(wxid),
+                )
+                ((row?.get("nick_name") as? String)?.takeIf { it.isNotBlank() }) to
+                    ((row?.get("head_img_md5") as? String)?.takeIf { it.isNotBlank() })
+            }.getOrDefault(null to null)
+        }
     }
 
     // ---- 会话 ----

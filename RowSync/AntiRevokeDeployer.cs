@@ -131,6 +131,11 @@ namespace WeChatSync.RowSync
                         }
                     foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
                     {
+                        // FTS 索引库的影子表也带 local_type，但不是消息主表：跳过，避免重复归档
+                        if (Path.GetFileName(dbFile).IndexOf("fts", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            continue;
+                        }
                         var db = connection.GetDatabase(dbFile);
                         DeployDatabase(db, result);
                     }

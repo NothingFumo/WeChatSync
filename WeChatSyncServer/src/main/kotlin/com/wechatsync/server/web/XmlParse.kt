@@ -62,6 +62,45 @@ object XmlParse {
         return null
     }
 
+    /** 朋友圈媒体项:url + 缩略图 + 解密 key + 类型(image/video)。 */
+    data class MomentMediaInfo(val url: String, val thumb: String?, val key: String?, val token: String?, val kind: String)
+
+    /**
+     * 朋友圈 XML:媒体项。图片 key 在 `<url key="...">`，视频 key 在整条动态的 `<enc key="...">`。
+     */
+    fun momentMedia(xml: String): List<MomentMediaInfo> {
+        val encKey = attribute(xml, "enc", "key")
+        val items = mutableListOf<MomentMediaInfo>()
+        val mediaRegex = Regex("""<media>([\s\S]*?)</media>""", RegexOption.IGNORE_CASE)
+        for (media in mediaRegex.findAll(xml)) {
+            val body = media.groupValues[1]
+            val urlTag = Regex("""<url\b([^>]*)>([\s\S]*?)</url>""", RegexOption.IGNORE_CASE).find(body)
+            val url = urlTag?.groupValues?.get(2)?.trim().orEmpty()
+            if (url.isEmpty() || url.startsWith("file://")) continue
+            val attrs = urlTag?.groupValues?.get(1).orEmpty()
+            val urlKey = Regex("""\bkey\s*=\s*["']([^"']*)["']""").find(attrs)?.groupValues?.get(1)
+            val urlToken = Regex("""\btoken\s*=\s*["']([^"']*)["']""").find(attrs)?.groupValues?.get(1)
+            val thumbTag = Regex("""<thumb\b([^>]*)>([\s\S]*?)</thumb>""", RegexOption.IGNORE_CASE).find(body)
+            val thumb = thumbTag?.groupValues?.get(2)?.trim()?.takeIf { it.isNotEmpty() }
+            val thumbToken = thumbTag?.groupValues?.get(1)?.let { thumbAttrs ->
+                Regex("""\btoken\s*=\s*["']([^"']*)["']""").find(thumbAttrs)?.groupValues?.get(1)
+            }
+            val token = urlToken ?: thumbToken ?: value(body, "token")
+            val isVideo = url.contains("snsvideodownload", true) ||
+                (!url.contains("vweixinthumb", true) && (url.contains(".mp4", true) || url.contains("video", true)))
+            val key = if (isVideo) (encKey ?: urlKey) else (urlKey ?: encKey)
+            items.add(MomentMediaInfo(url, thumb, key, token, if (isVideo) "video" else "image"))
+        }
+        if (items.isEmpty()) {
+            val fallbackKey = encKey
+            return momentUrls(xml).map { url ->
+                val isVideo = url.contains("snsvideodownload", true) || url.contains(".mp4", true)
+                MomentMediaInfo(url, null, fallbackKey, null, if (isVideo) "video" else "image")
+            }
+        }
+        return items
+    }
+
     /** 朋友圈 XML:图片/视频 URL 列表(CDN 直链,前端直接加载) */
     fun momentUrls(xml: String): List<String> {
         val urls = mutableListOf<String>()

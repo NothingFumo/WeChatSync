@@ -196,7 +196,12 @@ function MessageRow({ message, session, wxid, onImage }: MessageRowProps) {
 
   return (
     <div className={cn('mb-3.5 flex items-start gap-2', mine && 'flex-row-reverse')}>
-      <Avatar name={sender} seed={sender} className="h-[38px] w-[38px] text-[15px]" />
+      <Avatar
+        name={sender}
+        seed={sender}
+        src={api.avatarUrl(wxid, mine ? wxid : sender)}
+        className="h-[38px] w-[38px] text-[15px]"
+      />
       <div className={cn('min-w-0 max-w-[66%]', mine && 'items-end text-right')}>
         {!mine && sender !== session.username ? (
           <div className="mb-1 px-1 text-left text-xs text-wx-muted">{sender}</div>

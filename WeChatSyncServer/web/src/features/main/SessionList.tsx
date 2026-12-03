@@ -3,6 +3,7 @@ import { BadgeCheck, ChevronDown, Newspaper, Plus, Search } from 'lucide-react'
 import type { Session } from '@/lib/types'
 import { buildChatRows, type GroupRow } from '@/lib/sessions'
 import { fmtTime } from '@/lib/format'
+import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Avatar } from '@/components/Avatar'
 import { Input } from '@/components/ui/input'
@@ -101,6 +102,7 @@ export function SessionList({ wxid, sessions, error, selected, onSelect, onOpenC
               <Avatar
                 name={row.session.displayName}
                 seed={row.session.username}
+                src={api.avatarUrl(wxid, row.session.username, row.session.avatarMd5)}
                 unread={row.session.unreadCount}
                 className="h-10 w-10"
               />
@@ -122,6 +124,7 @@ export function SessionList({ wxid, sessions, error, selected, onSelect, onOpenC
               onOpenChange={(open) => toggleGroup(row, open)}
               onSelect={onSelect}
               selected={selected}
+              wxid={wxid}
             />
           ),
         )}
@@ -133,12 +136,13 @@ export function SessionList({ wxid, sessions, error, selected, onSelect, onOpenC
 interface FolderRowProps {
   row: GroupRow
   open: boolean
+  wxid: string
   onOpenChange: (open: boolean) => void
   onSelect: (session: Session) => void
   selected?: string | null
 }
 
-function FolderRow({ row, open, onOpenChange, onSelect, selected }: FolderRowProps) {
+function FolderRow({ row, open, wxid, onOpenChange, onSelect, selected }: FolderRowProps) {
   const Icon = row.key === 'subscription' ? Newspaper : BadgeCheck
   const holderSummary = row.holder?.summary ?? row.members[0]?.summary ?? ''
   const lastSeen = row.holder?.lastTimestamp ?? row.members[0]?.lastTimestamp ?? null
@@ -192,6 +196,7 @@ function FolderRow({ row, open, onOpenChange, onSelect, selected }: FolderRowPro
             <Avatar
               name={member.displayName}
               seed={member.username}
+              src={api.avatarUrl(wxid, member.username, member.avatarMd5)}
               unread={member.unreadCount}
               className="h-8 w-8 text-sm"
             />

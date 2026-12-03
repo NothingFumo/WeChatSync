@@ -48,12 +48,23 @@ export interface Contact {
   avatarMd5?: string | null
 }
 
+export interface MomentMedia {
+  url: string
+  thumb?: string | null
+  key?: string | null
+  token?: string | null
+  kind: 'image' | 'video'
+}
+
 export interface Moment {
   tid: number
   createTime: number
   userName: string
+  nickname?: string | null
+  avatarMd5?: string | null
   text?: string | null
   urls: string[]
+  media?: MomentMedia[]
 }
 
 export interface ClientInfo {

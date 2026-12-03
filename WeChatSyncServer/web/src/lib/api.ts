@@ -52,4 +52,9 @@ export const api = {
     const sep = path.includes('?') ? '&' : '?'
     return `${path}${sep}token=${encodeURIComponent(auth.token)}`
   },
+  avatarUrl(wxid: string, user?: string | null, md5?: string | null) {
+    if (user) return api.mediaUrl(`/api/web/${wxid}/avatar?user=${encodeURIComponent(user)}`)
+    if (md5) return api.mediaUrl(`/api/web/${wxid}/avatar?md5=${encodeURIComponent(md5)}`)
+    return undefined
+  },
 }

@@ -126,6 +126,8 @@ export interface ClientInfo {
   paused?: boolean
   pending?: number
   fatal?: string | null
+  at?: string
+  receivedAt?: number
 }
 
 export type RevokeMode = 'marker' | 'original' | 'hide'

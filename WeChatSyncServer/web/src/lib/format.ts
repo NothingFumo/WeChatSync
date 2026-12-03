@@ -15,6 +15,21 @@ export function fmtDay(ts?: number | null): string {
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+/** 朋友圈相对时间：刚刚 / N分钟前 / N小时前 / 昨天 / 日期。 */
+export function fmtMomentTime(ts?: number | null): string {
+  if (!ts) return ''
+  const d = new Date(ts * 1000)
+  const diffMin = Math.floor((Date.now() - d.getTime()) / 60000)
+  if (diffMin < 1) return '刚刚'
+  if (diffMin < 60) return `${diffMin}分钟前`
+  const now = new Date()
+  const yesterday = new Date()
+  yesterday.setDate(yesterday.getDate() - 1)
+  if (d.toDateString() === now.toDateString()) return `${Math.floor(diffMin / 60)}小时前`
+  if (d.toDateString() === yesterday.toDateString()) return '昨天'
+  return fmtTime(ts)
+}
+
 export function initial(text?: string | null): string {
   return (text || '?').trim().slice(0, 1).toUpperCase()
 }

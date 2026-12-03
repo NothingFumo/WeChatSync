@@ -615,12 +615,34 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         val contacts = contactMeta(wxid)
         return db.use { conn ->
             runCatching {
-                val sql = buildString {
-                    append("SELECT tid, user_name, content FROM SnsTimeLine")
-                    if (before != null) append(" WHERE tid < ?")
-                    append(" ORDER BY tid DESC LIMIT ?")
+                val hasArchive = conn.query(
+                    "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
+                    listOf("_wcs_sns_timeline_archive"),
+                ).isNotEmpty()
+                val sql = if (hasArchive) {
+                    buildString {
+                        append("SELECT tid, user_name, content FROM (")
+                        append("SELECT tid, user_name, content FROM \"SnsTimeLine\"")
+                        if (before != null) append(" WHERE tid < ?")
+                        append(" UNION ALL ")
+                        append("SELECT a.tid, a.user_name, a.content FROM \"_wcs_sns_timeline_archive\" a")
+                        append(" WHERE NOT EXISTS (SELECT 1 FROM \"SnsTimeLine\" m WHERE m.tid = a.tid)")
+                        if (before != null) append(" AND a.tid < ?")
+                        append(") ORDER BY tid DESC LIMIT ?")
+                    }
+                } else {
+                    buildString {
+                        append("SELECT tid, user_name, content FROM \"SnsTimeLine\"")
+                        if (before != null) append(" WHERE tid < ?")
+                        append(" ORDER BY tid DESC LIMIT ?")
+                    }
                 }
-                val params = if (before != null) listOf(before, limit) else listOf(limit)
+                val params = when {
+                    hasArchive && before != null -> listOf(before, before, limit)
+                    hasArchive -> listOf(limit)
+                    before != null -> listOf(before, limit)
+                    else -> listOf(limit)
+                }
                 conn.query(sql, params).mapNotNull { row ->
                     val content = row["content"] as? String
                     val tid = (row["tid"] as? Number)?.toLong() ?: 0L

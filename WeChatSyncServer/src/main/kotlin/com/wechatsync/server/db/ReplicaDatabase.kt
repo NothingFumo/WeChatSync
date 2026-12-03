@@ -58,6 +58,8 @@ class ReplicaDatabase private constructor(
                         if (!seen.add(key)) continue
                         if (row.tableName.startsWith(ARCHIVE_PREFIX)) {
                             handleArchiveRow(db, row)
+                        } else if (row.tableName == SNS_ARCHIVE_TABLE) {
+                            handleSnsArchiveRow(db, row)
                         } else {
                             writeRow(db, row)
                         }
@@ -260,6 +262,17 @@ class ReplicaDatabase private constructor(
         }
     }
 
+    /** 朋友圈归档行:先保留归档行,再按 tid(回退源 rowid)对 SnsTimeLine 幂等删除。 */
+    private fun handleSnsArchiveRow(db: SqlcipherDb, row: SyncedRow) {
+        writeRow(db, row)
+        val tid = (row.values["tid"] as? Number)?.toLong()
+        val sourceRowid = (row.values["_wcs_source_rowid"] as? Number)?.toLong()
+        when {
+            tid != null -> db.execute("DELETE FROM ${quote(SNS_SOURCE_TABLE)} WHERE tid = ?", listOf(tid))
+            sourceRowid != null -> db.execute("DELETE FROM ${quote(SNS_SOURCE_TABLE)} WHERE rowid = ?", listOf(sourceRowid))
+        }
+    }
+
     private fun insertMeta(db: SqlcipherDb, key: String) {
         db.execute(
             "INSERT OR REPLACE INTO _sync_meta (key, value) VALUES (?, ?)",
@@ -278,6 +291,8 @@ class ReplicaDatabase private constructor(
 
     companion object {
         private const val ARCHIVE_PREFIX = "_wcs_anti_revoke_archive_"
+        private const val SNS_ARCHIVE_TABLE = "_wcs_sns_timeline_archive"
+        private const val SNS_SOURCE_TABLE = "SnsTimeLine"
         private val pathLocks = ConcurrentHashMap<String, Any>()
 
         fun open(dbPath: Path, keyHex: String): ReplicaDatabase = ReplicaDatabase(dbPath, keyHex)

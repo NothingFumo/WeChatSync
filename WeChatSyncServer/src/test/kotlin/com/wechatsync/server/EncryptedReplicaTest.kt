@@ -91,6 +91,36 @@ class EncryptedReplicaTest {
     }
 
     @Test
+    fun `朋友圈归档行删除主表并保留归档`() {
+        val path = newDb()
+        val replica = ReplicaDatabase.open(path, key)
+        val snsSchema = listOf(
+            "CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY, user_name TEXT, content TEXT)",
+            "CREATE TABLE _wcs_sns_timeline_archive(tid INTEGER, user_name TEXT, content TEXT, " +
+                "_wcs_source_rowid INTEGER, _wcs_deleted_at INTEGER)",
+        )
+        replica.applyBatch(
+            snsSchema,
+            listOf(SyncedRow("SnsTimeLine", 1, mapOf("tid" to 100L, "user_name" to "wxid_a", "content" to "<TimelineObject/>"))),
+        )
+        replica.applyBatch(
+            emptyList(),
+            listOf(
+                SyncedRow(
+                    "_wcs_sns_timeline_archive", 1, mapOf(
+                        "tid" to 100L, "user_name" to "wxid_a", "content" to "<TimelineObject/>",
+                        "_wcs_source_rowid" to 1L, "_wcs_deleted_at" to 123L,
+                    )
+                )
+            ),
+        )
+        SqlcipherDb.open(path, key).use { db ->
+            assertEquals(0, db.query("SELECT 1 FROM SnsTimeLine").size)
+            assertEquals(1, db.query("SELECT 1 FROM _wcs_sns_timeline_archive").size)
+        }
+    }
+
+    @Test
     fun `明文 sqlite 无法读取加密库`() {
         val path = newDb()
         ReplicaDatabase.open(path, key).applyBatch(

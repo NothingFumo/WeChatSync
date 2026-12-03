@@ -57,6 +57,9 @@ data class ContactDto(
 )
 
 @Serializable
+data class MomentMediaDto(val url: String, val thumb: String?, val key: String?, val token: String?, val kind: String)
+
+@Serializable
 data class MomentDto(
     val tid: Long,
     /** 发布时间(秒)。tid 高 41 位为毫秒时间戳：`tid ushr 23`。 */
@@ -68,6 +71,8 @@ data class MomentDto(
     val avatarMd5: String?,
     val text: String?,
     val urls: List<String>,
+    /** 媒体项（含解密 key 与 image/video 类型）。 */
+    val media: List<MomentMediaDto>,
 )
 
 /**
@@ -611,6 +616,9 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         avatarMd5 = contacts[userName]?.avatarMd5,
                         text = content?.let { XmlParse.momentText(it) },
                         urls = content?.let { XmlParse.momentUrls(it) } ?: emptyList(),
+                        media = content?.let { xml ->
+                            XmlParse.momentMedia(xml).map { MomentMediaDto(it.url, it.thumb, it.key, it.token, it.kind) }
+                        } ?: emptyList(),
                     )
                 }
             }.getOrDefault(emptyList())

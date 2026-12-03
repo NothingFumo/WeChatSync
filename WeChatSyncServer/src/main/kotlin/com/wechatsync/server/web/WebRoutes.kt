@@ -238,9 +238,103 @@ fun Route.webRoutes(
             call.response.headers.append("Cache-Control", "public, max-age=86400")
             call.respondBytes(avatarBytes, detectImageType(avatarBytes) ?: ContentType.Image.JPEG)
         }
+
+        // 朋友圈媒体代理：直链校验微信 UA（带 Referer 会返回占位图），由服务端拉取并落盘缓存
+        get("/{wxid}/sns-media") {
+            val raw = call.request.queryParameters["url"]?.trim().orEmpty()
+            val uri = runCatching { java.net.URI(raw) }.getOrNull()
+            if (uri == null || uri.scheme?.lowercase() != "https" || !isAllowedSnsHost(uri.host)) {
+                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法的朋友圈媒体地址"))
+                return@get
+            }
+            val cacheDir = mediaCache.resolve("sns")
+            cacheDir.createDirectories()
+            val key = sha256Hex(raw)
+            val cached = cacheDir.resolve(key)
+            var payload = if (Files.isRegularFile(cached)) {
+                runCatching { Files.readAllBytes(cached) }.getOrNull()
+            } else null
+            if (payload == null) {
+                payload = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    fetchSnsMedia(uri)?.also { data ->
+                        runCatching {
+                            val tmp = cacheDir.resolve("$key.tmp")
+                            Files.write(tmp, data)
+                            Files.move(tmp, cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                        }
+                    }
+                }
+            }
+            if (payload == null) {
+                call.respond(HttpStatusCode.BadGateway, ErrorResponse("朋友圈媒体下载失败"))
+                return@get
+            }
+            call.response.headers.append("Cache-Control", "public, max-age=86400")
+            call.respondBytes(
+                payload,
+                detectImageType(payload) ?: detectVideoType(payload) ?: ContentType.Application.OctetStream,
+            )
+        }
     }
 }
 
+
+private val snsHttpClient: java.net.http.HttpClient = java.net.http.HttpClient.newBuilder()
+    .connectTimeout(java.time.Duration.ofSeconds(10))
+    .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
+    .build()
+
+private const val SNS_USER_AGENT = "MicroMessenger Client"
+
+private const val SNS_MAX_BYTES = 32L * 1024 * 1024
+
+/** 朋友圈媒体只允许腾讯内容域，避免代理变成开放 SSRF。 */
+private fun isAllowedSnsHost(host: String?): Boolean {
+    val h = host?.lowercase() ?: return false
+    return h == "qq.com" || h.endsWith(".qq.com") ||
+        h == "qpic.cn" || h.endsWith(".qpic.cn") ||
+        h == "weixin.qq.com" || h.endsWith(".weixin.qq.com")
+}
+
+/** 朋友圈直链要求 MicroMessenger Client UA，且不能带 Referer；失败或超限返回 null。 */
+private fun fetchSnsMedia(uri: java.net.URI): ByteArray? = runCatching {
+    val request = java.net.http.HttpRequest.newBuilder(uri)
+        .timeout(java.time.Duration.ofSeconds(30))
+        .header("User-Agent", SNS_USER_AGENT)
+        .header("Accept", "*/*")
+        .GET()
+        .build()
+    val response = snsHttpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofInputStream())
+    if (response.statusCode() !in 200..299) return null
+    response.body().use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > SNS_MAX_BYTES) return null
+            out.write(buffer, 0, read)
+        }
+        out.toByteArray()
+    }
+}.getOrNull()
+
+private fun detectVideoType(data: ByteArray): ContentType? = when {
+    data.size >= 12 &&
+        data[4] == 'f'.code.toByte() && data[5] == 't'.code.toByte() &&
+        data[6] == 'y'.code.toByte() && data[7] == 'p'.code.toByte() -> ContentType.Video.MP4
+    data.size >= 4 &&
+        data[0] == 0x1A.toByte() && data[1] == 0x45.toByte() &&
+        data[2] == 0xDF.toByte() && data[3] == 0xA3.toByte() -> ContentType("video", "webm")
+    else -> null
+}
+
+private fun sha256Hex(text: String): String =
+    java.security.MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
 
 private fun detectImageType(data: ByteArray): ContentType? = when {
     data.size >= 3 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte() && data[2] == 0xFF.toByte() ->

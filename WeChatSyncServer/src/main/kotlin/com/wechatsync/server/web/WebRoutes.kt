@@ -109,6 +109,10 @@ fun Route.webRoutes(
             call.respond(controlStore.issueDeployCommand(call.baseUrl()))
         }
 
+        get("/{wxid}/profile") {
+            call.respond(queries.profile(call.parameters["wxid"] ?: ""))
+        }
+
         get("/{wxid}/sessions") {
             val wxid = call.parameters["wxid"] ?: ""
             call.respond(queries.sessions(wxid))

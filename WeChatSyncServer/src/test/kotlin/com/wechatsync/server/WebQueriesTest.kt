@@ -52,7 +52,7 @@ class WebQueriesTest {
         ReplicaDatabase.open(contactDb, key).applyBatch(
             listOf(
                 "CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, local_type INTEGER, " +
-                    "remark TEXT, nick_name TEXT, head_img_md5 TEXT, delete_flag INTEGER)"
+                    "remark TEXT, nick_name TEXT, alias TEXT, description TEXT, head_img_md5 TEXT, delete_flag INTEGER)"
             ),
             listOf(
                 SyncedRow(

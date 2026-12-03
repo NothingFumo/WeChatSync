@@ -109,7 +109,14 @@ export function SessionList({ wxid, sessions, error, selected, onSelect, onOpenC
               <div className="min-w-0 flex-1">
                 <div className="truncate text-[15px]">{row.session.displayName}</div>
                 <div className="mt-0.5 truncate text-[13px] text-wx-muted">
-                  {row.session.summary ?? ''}
+                  {row.session.draft
+                    ? `[草稿] ${row.session.draft}`
+                    : `${
+                        (row.session.username.endsWith('@chatroom') || row.session.type === 2) &&
+                        row.session.lastSenderDisplayName
+                          ? row.session.lastSenderDisplayName + '：'
+                          : ''
+                      }${row.session.summary ?? ''}`}
                 </div>
               </div>
               <div className="shrink-0 self-start pt-0.5 text-[11px] text-wx-hint">

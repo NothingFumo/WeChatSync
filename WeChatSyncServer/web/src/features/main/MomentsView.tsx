@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { ImageOff, Play } from 'lucide-react'
+import { Heart, ImageOff, MapPin, Play } from 'lucide-react'
 import { api } from '@/lib/api'
 import { fixMomentUrl, fmtTime } from '@/lib/format'
 import { decryptSns, hasImageMagic, hasMp4Magic } from '@/lib/snsDecrypt'
@@ -57,6 +57,8 @@ export function MomentsView({ wxid }: { wxid: string }) {
         <div className="p-10 text-center text-sm text-wx-hint">暂无朋友圈数据</div>
       ) : null}
       {moments.map((moment) => {
+        const likes = moment.likes ?? []
+        const comments = moment.comments ?? []
         const media: MomentMedia[] =
           moment.media && moment.media.length > 0
             ? moment.media
@@ -92,6 +94,34 @@ export function MomentsView({ wxid }: { wxid: string }) {
               <div className="grid grid-cols-3 gap-1">
                 {media.slice(0, 9).map((item) => (
                   <MomentMediaItem key={item.url} media={item} wxid={wxid} onOpen={setLightbox} />
+                ))}
+              </div>
+            ) : null}
+            {moment.location ? (
+              <div className="mt-2 flex items-center gap-1 text-[13px] text-wx-link">
+                <MapPin className="h-3.5 w-3.5" />
+                {moment.location.name}
+              </div>
+            ) : null}
+            {likes.length > 0 || comments.length > 0 ? (
+              <div className="mt-2 rounded bg-[#f7f7f7] px-2.5 py-2 text-[14px] leading-relaxed">
+                {likes.length > 0 ? (
+                  <div className="flex items-start gap-1 text-wx-link">
+                    <Heart className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span className="break-words">{likes.map((like) => like.nickname).join('，')}</span>
+                  </div>
+                ) : null}
+                {comments.map((comment) => (
+                  <div key={comment.id || `${comment.nickname}-${comment.content}`} className="mt-1 break-words">
+                    <span className="text-wx-link">{comment.nickname}</span>
+                    {comment.refNickname ? (
+                      <>
+                        {' '}回复{' '}
+                        <span className="text-wx-link">{comment.refNickname}</span>
+                      </>
+                    ) : null}
+                    ：{comment.content || '[表情]'}
+                  </div>
                 ))}
               </div>
             ) : null}

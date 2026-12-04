@@ -22,6 +22,11 @@ namespace WeChatSync
             UploadFileTimeout = TimeSpan.FromMinutes(10); // 大媒体单请求（视频 GB 级）需宽松超时
             EnableRealtimeWatch = true;
             DatabaseRowBatchSize = 1000;
+            // 历史消息后台慢速同步；当日消息优先通道单独批量/间隔
+            DatabaseBacklogBatchSize = 200;
+            DatabaseBacklogDelay = TimeSpan.FromSeconds(3);
+            DatabaseTodayDelay = TimeSpan.FromMilliseconds(150);
+            FileBacklogDelay = TimeSpan.FromMilliseconds(200);
             UploadConcurrency = 8;
             KeyRefreshInterval = TimeSpan.FromSeconds(60);
             ClientMachineId = Environment.MachineName;
@@ -67,6 +72,18 @@ namespace WeChatSync
         public TimeSpan UploadFileTimeout { get; set; }
         public bool EnableRealtimeWatch { get; set; }
         public int DatabaseRowBatchSize { get; set; }
+
+        /// <summary>历史消息后台同步单批行数（越小峰值内存越低）。</summary>
+        public int DatabaseBacklogBatchSize { get; set; }
+
+        /// <summary>历史消息批次之间的等待（后台慢速）。</summary>
+        public TimeSpan DatabaseBacklogDelay { get; set; }
+
+        /// <summary>当日消息优先通道批次之间的等待。</summary>
+        public TimeSpan DatabaseTodayDelay { get; set; }
+
+        /// <summary>历史文件补传节奏（每 20 个文件等待一次）。</summary>
+        public TimeSpan FileBacklogDelay { get; set; }
 
         /// <summary>文件上传并发上限，限制海量小文件上传时的连接数与磁盘压力。</summary>
         public int UploadConcurrency { get; set; }

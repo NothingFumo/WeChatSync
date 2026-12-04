@@ -70,6 +70,7 @@
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="ProcessHardening.cs" />
+    <Compile Include="ProcessMemoryTrimmer.cs" />
     <Compile Include="ClientControlService.cs" />
     <Compile Include="ClientDeployForm.cs" />
     <Compile Include="RowSync\DatabaseRowCursorStore.cs" />

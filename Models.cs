@@ -21,6 +21,9 @@ namespace WeChatSync
 
         public long UploadedLength { get; set; }
         public DateTime UploadedLastWriteUtc { get; set; }
+
+        /// <summary>源文件最后修改时间（UTC），用于当日优先/后台慢速分层。</summary>
+        public DateTime LastWriteUtc { get; set; }
     }
 
     /// <summary>带类型的行值（协议 v2）：n=null、i=int、r=real、s=text、b=blob(base64)。</summary>
@@ -133,6 +136,13 @@ namespace WeChatSync
         public string PrimaryDatabasePath { get; set; }
 
         public string ChangeKind { get; set; }
+
+        /// <summary>同步模式：backlog=历史增量（后台慢速）；today=当日消息（优先）。</summary>
+        public string Mode { get; set; } = "backlog";
+
+        /// <summary>当日优先通道的内存游标（表名 → rowid），不写入持久水位。</summary>
+        public Dictionary<string, long> TodayCursors { get; } =
+            new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         public DateTime LastWriteUtc { get; set; }
 
         /// <summary>库文件创建时间（Ticks）：用于识别客户端删库重建。</summary>

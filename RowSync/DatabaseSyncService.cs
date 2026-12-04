@@ -28,7 +28,10 @@ namespace WeChatSync.RowSync
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly SyncGate _gate;
 
-        public int PendingCount { get { return _pending.Count; } }
+        private readonly BlockingCollection<DatabaseSyncItem> _todayPending =
+            new BlockingCollection<DatabaseSyncItem>();
+
+        public int PendingCount { get { return _pending.Count + _todayPending.Count; } }
         private Task _worker;
         private readonly Func<string, string> _keyProvider;
         private SqlcipherConnection _rowConnection;
@@ -51,7 +54,93 @@ namespace WeChatSync.RowSync
         public void Start()
         {
             _worker = Task.Run(() => WorkerLoop());
+            var todayThread = new Thread(TodayLoop) { IsBackground = true, Name = "TodayPrioritySync" };
+            todayThread.Start();
+        }
 
+        /// <summary>当日消息优先通道：启动后立即跑一轮，之后每天 0 点后重跑。</summary>
+        private void TodayLoop()
+        {
+            while (!_cancellation.IsCancellationRequested)
+            {
+                try
+                {
+                    if (_keyStore.Snapshot().Count > 0)
+                    {
+                        break;
+                    }
+                }
+                catch
+                {
+                }
+                Thread.Sleep(TimeSpan.FromSeconds(5));
+            }
+
+            while (!_cancellation.IsCancellationRequested)
+            {
+                try
+                {
+                    RequestTodaySync();
+                }
+                catch
+                {
+                }
+                var next = DateTime.Today.AddDays(1).AddMinutes(1) - DateTime.Now;
+                if (next < TimeSpan.FromMinutes(1))
+                {
+                    next = TimeSpan.FromMinutes(1);
+                }
+                if (_cancellation.Token.WaitHandle.WaitOne(next))
+                {
+                    return;
+                }
+            }
+        }
+
+        /// <summary>把各账号消息库排入“当日优先”通道（不推进历史游标）。</summary>
+        public void RequestTodaySync()
+        {
+            var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
+            if (root == null)
+            {
+                return;
+            }
+            foreach (var account in AccountDiscovery.DiscoverAccounts(root))
+            {
+                var messageDir = Path.Combine(account.DirectoryPath, "db_storage", "message");
+                if (!Directory.Exists(messageDir))
+                {
+                    continue;
+                }
+                foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
+                {
+                    if (Path.GetFileName(dbFile).IndexOf("fts", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        continue;
+                    }
+                    var relative = "db_storage/message/" + Path.GetFileName(dbFile);
+                    var item = BuildItem(account.Wxid, relative, dbFile);
+                    if (item == null)
+                    {
+                        continue;
+                    }
+                    item.Mode = "today";
+                    var key = ItemKey(item);
+                    lock (_syncRoot)
+                    {
+                        if (_known.Add(key))
+                        {
+                            _todayPending.Add(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static string ItemKey(DatabaseSyncItem item)
+        {
+            var prefix = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase) ? "today|" : "";
+            return prefix + item.AccountId + "|" + item.DatabaseRelativePath;
         }
 
         /// <summary>镜像服务 db 文件变更回调（accountId, 主库相对路径, 主库绝对路径）。</summary>
@@ -129,9 +218,26 @@ namespace WeChatSync.RowSync
         {
             var token = _cancellation.Token;
             var reader = new SqlcipherRowReader(_keyProvider);
+            var queues = new[] { _todayPending, _pending };
 
-            foreach (var item in _pending.GetConsumingEnumerable(token))
+            while (!token.IsCancellationRequested)
             {
+                DatabaseSyncItem item;
+                try
+                {
+                    // 数组顺序即优先级：当日消息通道先于历史 backlog
+                    var queueIndex = BlockingCollection<DatabaseSyncItem>.TryTakeFromAny(
+                        queues, out item, Timeout.Infinite, token);
+                    if (queueIndex < 0)
+                    {
+                        continue;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
                 _gate.Wait(token);
                 try
                 {
@@ -143,14 +249,13 @@ namespace WeChatSync.RowSync
                 }
                 catch (Exception)
                 {
-
                     await DelayRetry(token).ConfigureAwait(false);
                 }
                 finally
                 {
                     lock (_syncRoot)
                     {
-                        _known.Remove(item.AccountId + "|" + item.DatabaseRelativePath);
+                        _known.Remove(ItemKey(item));
                     }
                 }
             }
@@ -158,6 +263,8 @@ namespace WeChatSync.RowSync
 
         private async Task ProcessItem(SqlcipherRowReader reader, DatabaseSyncItem item, CancellationToken token)
         {
+            var today = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase);
+            var batchSize = today ? _config.DatabaseRowBatchSize : _config.DatabaseBacklogBatchSize;
             while (!token.IsCancellationRequested)
             {
                 // 长连接复用：连接失效（微信重启/文件锁）时重建，避免每批 KDF 重派生
@@ -173,7 +280,7 @@ namespace WeChatSync.RowSync
                 DatabaseRowReadResult result;
                 try
                 {
-                    result = await reader.ReadRowsAsync(item, _cursorStore, _config.DatabaseRowBatchSize, connection, token).ConfigureAwait(false);
+                    result = await reader.ReadRowsAsync(item, _cursorStore, batchSize, connection, token).ConfigureAwait(false);
                 }
                 catch (SqlcipherException)
                 {
@@ -223,7 +330,9 @@ namespace WeChatSync.RowSync
                 {
                     return;
                 }
-                // 还有更多行：立即续读
+                // 当日优先尽快追上；历史消息后台慢速推进
+                await Task.Delay(today ? _config.DatabaseTodayDelay : _config.DatabaseBacklogDelay, token)
+                    .ConfigureAwait(false);
             }
         }
 
@@ -333,6 +442,7 @@ namespace WeChatSync.RowSync
             {
             }
             _pending.Dispose();
+            _todayPending.Dispose();
             _cancellation.Dispose();
         }
     }

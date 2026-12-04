@@ -17,6 +17,9 @@ namespace WeChatSync
             SyncCheckpointStore checkpoint)
         {
             var items = new List<UploadItem>();
+            var recent = new List<UploadItem>();
+            var backlog = new List<UploadItem>();
+            var todayStartUtc = DateTime.Today.ToUniversalTime();
             if (account == null || string.IsNullOrEmpty(account.DirectoryPath) || !Directory.Exists(account.DirectoryPath))
             {
                 return items;
@@ -55,15 +58,20 @@ namespace WeChatSync
                     continue;
                 }
 
-                items.Add(new UploadItem
+                var item = new UploadItem
                 {
                     AccountId = account.Wxid,
                     SourcePath = file,
                     RelativePath = relativePath,
-                    ContentKind = InferContentKind(relativePath)
-                });
+                    ContentKind = InferContentKind(relativePath),
+                    LastWriteUtc = info.LastWriteTimeUtc,
+                };
+                // 当日修改的文件优先入队；其余历史文件后台慢速
+                (info.LastWriteTimeUtc >= todayStartUtc ? recent : backlog).Add(item);
             }
 
+            items.AddRange(recent);
+            items.AddRange(backlog);
             return items;
         }
 

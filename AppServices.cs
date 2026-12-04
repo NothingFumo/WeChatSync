@@ -22,6 +22,8 @@ namespace WeChatSync
         private DatabaseSyncService _databaseSync;
         private AntiRevokeDeployer _antiRevoke;
         private readonly SyncGate _gate = new SyncGate();
+        private readonly System.Threading.CancellationTokenSource _lifetime =
+            new System.Threading.CancellationTokenSource();
 
         public bool IsPaused { get { return _gate.IsPaused; } }
 
@@ -86,10 +88,13 @@ namespace WeChatSync
             };
 
             _mirror.Start();
+            ProcessMemoryTrimmer.Start(() => PendingCount, _lifetime.Token);
         }
 
         public void Dispose()
         {
+            _lifetime.Cancel();
+            _lifetime.Dispose();
             if (_mirror != null)
             {
                 _mirror.DatabaseFileChanged -= _databaseSync.OnDatabaseFileChanged;

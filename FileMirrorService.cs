@@ -133,15 +133,26 @@ namespace WeChatSync
             }
 
             var planned = 0;
+            var todayStartUtc = DateTime.Today.ToUniversalTime();
             foreach (var account in accounts)
             {
                 EnsureWatcher(account);
 
                 var items = FileSyncPlanner.PlanAccountFiles(account, _checkpoint);
+                var backlogCount = 0;
                 foreach (var item in items)
                 {
                     EnqueueBySize(item);
                     planned++;
+                    // 当日文件直接入队；历史文件按节奏补传，避免抢占带宽与 CPU
+                    if (item.LastWriteUtc < todayStartUtc)
+                    {
+                        backlogCount++;
+                        if (backlogCount % 20 == 0)
+                        {
+                            Thread.Sleep(_config.FileBacklogDelay);
+                        }
+                    }
                 }
 
                 // 数据库文件不进镜像（排除），但事件仍需通知行级同步
@@ -276,7 +287,8 @@ namespace WeChatSync
                     AccountId = account.Wxid,
                     SourcePath = fullPath,
                     RelativePath = relativePath,
-                    ContentKind = FileSyncPlanner.InferContentKind(relativePath)
+                    ContentKind = FileSyncPlanner.InferContentKind(relativePath),
+                    LastWriteUtc = info.LastWriteTimeUtc,
                 };
                 EnqueueBySize(item);
             }

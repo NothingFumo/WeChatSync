@@ -144,6 +144,13 @@ namespace WeChatSync.RowSync
             var tables = SqlcipherInterop.Query(db,
                 "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
 
+            var todayOnly = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase);
+            long dayStart = 0;
+            if (todayOnly)
+            {
+                dayStart = new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds();
+            }
+
             var rows = new List<DatabaseSyncedRow>();
             var schemaSqls = new List<string>();
             var tableWatermarks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
@@ -184,25 +191,49 @@ namespace WeChatSync.RowSync
                     continue; // 无稳定游标，先跳过
                 }
 
-                // 多读一行判断是否还有后续批次，实际仍裁剪回 remaining 条
-                var lastRowId = cursorStore == null
-                    ? 0
-                    : cursorStore.GetLastRowId(item.AccountId, item.DatabaseRelativePath, tableName);
-                if (cursorStore != null && lastRowId > 0 && ReadMaxRowId(db, tableName) < lastRowId)
+                if (todayOnly && (tableSchemaSql == null ||
+                    tableSchemaSql.IndexOf("create_time", StringComparison.OrdinalIgnoreCase) < 0))
                 {
-                    // 客户端清空/删除该表：水位缩水，重置游标从头读（服务器幂等去重）
-                    cursorStore.ResetTable(item.AccountId, item.DatabaseRelativePath, tableName);
-                    lastRowId = 0;
+                    // 当日优先只扫描带 create_time 的消息表
+                    continue;
+                }
+
+                // 多读一行判断是否还有后续批次，实际仍裁剪回 remaining 条
+                long lastRowId;
+                if (todayOnly)
+                {
+                    item.TodayCursors.TryGetValue(tableName, out lastRowId);
+                }
+                else
+                {
+                    lastRowId = cursorStore == null
+                        ? 0
+                        : cursorStore.GetLastRowId(item.AccountId, item.DatabaseRelativePath, tableName);
+                    if (cursorStore != null && lastRowId > 0 && ReadMaxRowId(db, tableName) < lastRowId)
+                    {
+                        // 客户端清空/删除该表：水位缩水，重置游标从头读（服务器幂等去重）
+                        cursorStore.ResetTable(item.AccountId, item.DatabaseRelativePath, tableName);
+                        lastRowId = 0;
+                    }
                 }
                 var remaining = maxRows - rows.Count;
 
-                var sql = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "SELECT rowid AS \"{0}\", * FROM {1} WHERE rowid > {2} ORDER BY rowid ASC LIMIT {3}",
-                    RowIdAlias,
-                    QuoteIdentifier(tableName),
-                    lastRowId,
-                    remaining + 1);
+                var sql = todayOnly
+                    ? string.Format(
+                        CultureInfo.InvariantCulture,
+                        "SELECT rowid AS \"{0}\", * FROM {1} WHERE rowid > {2} AND create_time >= {3} ORDER BY rowid ASC LIMIT {4}",
+                        RowIdAlias,
+                        QuoteIdentifier(tableName),
+                        lastRowId,
+                        dayStart,
+                        remaining + 1)
+                    : string.Format(
+                        CultureInfo.InvariantCulture,
+                        "SELECT rowid AS \"{0}\", * FROM {1} WHERE rowid > {2} ORDER BY rowid ASC LIMIT {3}",
+                        RowIdAlias,
+                        QuoteIdentifier(tableName),
+                        lastRowId,
+                        remaining + 1);
                 var tableRows = SqlcipherInterop.Query(db, sql);
                 if (tableRows.Count > remaining)
                 {
@@ -233,10 +264,17 @@ namespace WeChatSync.RowSync
                         Values = values
                     });
 
-                    long currentMax;
-                    if (!tableWatermarks.TryGetValue(tableName, out currentMax) || rowId > currentMax)
+                    if (todayOnly)
                     {
-                        tableWatermarks[tableName] = rowId;
+                        item.TodayCursors[tableName] = rowId;
+                    }
+                    else
+                    {
+                        long currentMax;
+                        if (!tableWatermarks.TryGetValue(tableName, out currentMax) || rowId > currentMax)
+                        {
+                            tableWatermarks[tableName] = rowId;
+                        }
                     }
                 }
 

@@ -61,12 +61,11 @@ class ReplicaDatabase private constructor(
                         val serverId = (row.values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
                         val idempotentByKey = serverId != null || businessKeyOf(row.values) != null
                         if (!idempotentByKey && !seen.add(key)) continue
-                        if (row.tableName.startsWith(ARCHIVE_PREFIX)) {
-                            handleArchiveRow(db, row)
-                        } else if (row.tableName == SNS_ARCHIVE_TABLE) {
-                            handleSnsArchiveRow(db, row)
-                        } else {
-                            writeRow(db, row)
+                        when {
+                            row.tableName.startsWith(ARCHIVE_PREFIX) -> handleArchiveRow(db, row)
+                            row.tableName == SNS_ARCHIVE_TABLE -> handleSnsArchiveRow(db, row)
+                            row.tableName == TOMBSTONE_SESSION_TABLE -> handleSessionTombstone(db, row)
+                            else -> writeRow(db, row)
                         }
                         // 消息行（带 server_id）靠 server_id upsert 幂等，不再逐行记 meta
                         if (!idempotentByKey) insertMeta(db, key)
@@ -300,6 +299,22 @@ class ReplicaDatabase private constructor(
         }
     }
 
+    /**
+     * 会话删除墓碑：客户端 `SessionTable` 的 `AFTER DELETE` 触发器把删除事件写成一行
+     * `_wcs_tombstone_session(username, deleted_at)`。行级同步只读新增行，删除本身不可见，
+     * 墓碑就是让删除走上同一条通道。
+     *
+     * 处理：先保留墓碑行（幂等依据），再按 username 删除同构库里的会话。
+     * 乱序（先删后建再同步）可能误删刚重建的会话，由客户端 30 分钟整表重读自愈。
+     */
+    private fun handleSessionTombstone(db: SqlcipherDb, row: SyncedRow) {
+        writeRow(db, row)
+        val username = row.values["username"] as? String
+        if (username.isNullOrEmpty()) return
+        if (!tableExists(db, SESSION_SOURCE_TABLE)) return
+        db.execute("DELETE FROM ${quote(SESSION_SOURCE_TABLE)} WHERE username = ?", listOf(username))
+    }
+
     private fun insertMeta(db: SqlcipherDb, key: String) {
         db.execute(
             "INSERT OR REPLACE INTO _sync_meta (key, value) VALUES (?, ?)",
@@ -332,6 +347,8 @@ class ReplicaDatabase private constructor(
         private const val ARCHIVE_PREFIX = "_wcs_anti_revoke_archive_"
         private const val SNS_ARCHIVE_TABLE = "_wcs_sns_timeline_archive"
         private const val SNS_SOURCE_TABLE = "SnsTimeLine"
+        private const val TOMBSTONE_SESSION_TABLE = "_wcs_tombstone_session"
+        private const val SESSION_SOURCE_TABLE = "SessionTable"
         private val pathLocks = ConcurrentHashMap<String, Any>()
 
         fun open(dbPath: Path, keyHex: String): ReplicaDatabase = ReplicaDatabase(dbPath, keyHex)

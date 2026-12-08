@@ -55,11 +55,12 @@ class ReplicaDatabase private constructor(
                     val seen = querySyncedKeys(db, rows.map { metaKey(it.tableName, it.rowId) })
                     for (row in rows) {
                         val key = metaKey(row.tableName, row.rowId)
-                        // `_sync_meta` 按 (表,rowid) 永久去重：只对既无 server_id 又无业务主键的行
-                        // 有效。有主键的表必须放行，否则重读同一行永远被当成"已同步"，
-                        // 微信侧的原地 UPDATE（备注/delete_flag/未读数）一条也传不过来。
-                        val dedupeByRowId = row.values["server_id"] == null && businessKeyOf(row.values) == null
-                        if (dedupeByRowId && !seen.add(key)) continue
+                        // 只有"writeRow 无法按键幂等"的行才需要 (表,rowid) 逐行去重：
+                        //  - 避免有主键的表被这条永久去重挡住（否则原地 UPDATE 一条也传不过来）；
+                        //  - 同时避免给百万级消息行各写一条 _sync_meta（表无修剪，会无限膨胀）。
+                        val serverId = (row.values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
+                        val idempotentByKey = serverId != null || businessKeyOf(row.values) != null
+                        if (!idempotentByKey && !seen.add(key)) continue
                         if (row.tableName.startsWith(ARCHIVE_PREFIX)) {
                             handleArchiveRow(db, row)
                         } else if (row.tableName == SNS_ARCHIVE_TABLE) {
@@ -67,7 +68,8 @@ class ReplicaDatabase private constructor(
                         } else {
                             writeRow(db, row)
                         }
-                        insertMeta(db, key)
+                        // 消息行（带 server_id）靠 server_id upsert 幂等，不再逐行记 meta
+                        if (!idempotentByKey) insertMeta(db, key)
                         applied++
                     }
                     db.commit()

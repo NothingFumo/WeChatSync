@@ -72,6 +72,21 @@ class ReplicaUpsertTest {
         assertEquals(1L, queryLong(database, "SELECT COUNT(*) AS c FROM blob_store"))
     }
 
+    @Test
+    fun `带 server_id 的消息行不再逐行写 _sync_meta`() {
+        val database = open("message_0.db")
+        val schema = listOf(
+            "CREATE TABLE Msg_x(local_id INTEGER PRIMARY KEY, server_id INTEGER, content TEXT)",
+        )
+        val rows = listOf(SyncedRow("Msg_x", 1, mapOf("local_id" to 1L, "server_id" to 9001L, "content" to "hi")))
+
+        assertEquals(1, database.applyBatch(schema, rows))
+        // 重放：靠 server_id upsert 幂等，不会重复插入
+        assertEquals(1, database.applyBatch(emptyList(), rows))
+        assertEquals(1L, queryLong(database, "SELECT COUNT(*) AS c FROM Msg_x"), "重放不应重复插入")
+        assertEquals(0L, queryLong(database, "SELECT COUNT(*) AS c FROM _sync_meta"), "消息行不应占用 _sync_meta")
+    }
+
     private fun open(name: String): ReplicaDatabase =
         ReplicaDatabase.open(Files.createTempDirectory("wcs-upsert").resolve(name), key)
 

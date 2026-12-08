@@ -20,16 +20,17 @@
 3. **去重收窄**：`_sync_meta` 的 (表,rowid) 永久去重只保留给既无 `server_id` 又无业务主键的表，保住重放幂等，其余放行。
 4. **补索引**：为 `username` / `id` 建索引，避免每行更新退化成全表扫描。
 
-## 会话删除：墓碑机制（已实现）
+## 删除墓碑：会话与联系人（已实现）
 
-整表重读只能读到"还在的行"，读不到"已经不存在的行"——所以在删掉一个会话后，服务端会永远留着它。**整表替换**（服务端删掉不在本批的行）被否决：分批读取 + 网络中断下会误删。
+整表重读只能读到"还在的行"，读不到"已经不存在的行"——所以在删掉一个会话或联系人后，服务端会永远留着它。**整表替换**（服务端删掉不在本批的行）被否决：分批读取 + 网络中断下会误删。
 
 改为墓碑（tombstone）：把删除翻译成一次插入。
 
-- **客户端**：`SessionTable` 装 `AFTER DELETE` 触发器，往 `_wcs_tombstone_session(seq AUTOINCREMENT, username, deleted_at)` 追加一行。触发器是 AFTER DELETE、不 RAISE、不改原行，微信删除照常完成（已在真实 `session.db` 副本上验证：317 → 316 行，墓碑表新增 1 行）。
+- **客户端**：`SessionTable` 与 `contact` 各装一个 `AFTER DELETE` 触发器，往同一张 `_wcs_tombstone(seq AUTOINCREMENT, target, key_value, deleted_at)` 追加一行（`target` = `session` / `contact`，`key_value` = `username`）。触发器是 AFTER DELETE、不 RAISE、不改原行，微信删除照常完成——已在真实库副本上验证：`session.db` 317 → 316 行、`contact.db` 2873 → 2872 行，墓碑各新增 1 行。
 - **同步**：无需改协议——墓碑表是普通表、只增不删，rowid 水位自然覆盖。
-- **服务端**：`_wcs_tombstone_session` 行到达时先保留墓碑行（幂等依据），再 `DELETE FROM SessionTable WHERE username = ?`。
-- **边界**：同一批内若"先删后建"（会话删了又重建），表名字典序会让 `SessionTable` 的新行先写、墓碑后删，可能误删刚重建的会话；由客户端 30 分钟整表重读自愈。墓碑只覆盖物理 DELETE，`is_hidden=1` 这类隐藏是 UPDATE，已由上面的业务主键 upsert 覆盖。
+- **服务端**：`_wcs_tombstone` 行到达时先保留墓碑行（幂等依据），再按**白名单** `target -> (表名, 键列)` 删掉对应行（`session -> SessionTable.username`、`contact -> contact.username`）。白名单保证墓碑不能成为任意删表的入口。
+- **边界 1（乱序）**：同一批内若"先删后建"，表名字典序会让新行先写、墓碑后删，可能误删刚重建的行；由客户端 30 分钟整表重读自愈。
+- **边界 2（隐藏 ≠ 删除）**：`contact.delete_flag=1`（删好友）与 `SessionTable.is_hidden=1`（折叠/隐藏）都是 UPDATE，不是物理 DELETE——走业务主键 upsert 覆盖，不产生墓碑，也不需要墓碑。
 
 ## 仍不接受的
 

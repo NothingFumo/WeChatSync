@@ -91,6 +91,8 @@ data class ContactDto(
     val nickname: String? = null,
     val alias: String? = null,
     val description: String? = null,
+    /** 微信已算好的拼音（全拼 + 首字母，含备注），用于联系人搜索的拼音匹配。 */
+    val pinyin: String? = null,
 )
 
 @Serializable
@@ -774,25 +776,53 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
     }
 
 
+    private val PINYIN_COLUMNS = listOf(
+        "pin_yin_initial",
+        "quan_pin",
+        "remark_pin_yin_initial",
+        "remark_quan_pin",
+    )
+
     fun contacts(wxid: String): List<ContactDto> {
         val db = replicaStore.openRead(wxid, "db_storage/contact/contact.db") ?: return emptyList()
         return db.use { conn ->
             runCatching {
+                // 拼音列由微信预先算好（全拼 + 首字母，备注另有独立列），直接读，不用自己转拼音。
+                // 老库可能缺列，按实际列裁剪，避免整条查询失败。
+                val columns = conn.query("PRAGMA table_info(contact)")
+                    .mapNotNull { it["name"] as? String }
+                    .toSet()
+                val pinyinColumns = PINYIN_COLUMNS.filter { it in columns }
+                val select = (
+                    listOf("username", "local_type", "remark", "nick_name", "alias", "description", "head_img_md5") +
+                        pinyinColumns
+                    ).joinToString(", ")
                 conn.query(
-                    """SELECT username, local_type, remark, nick_name, alias, description, head_img_md5
+                    """SELECT $select
                        FROM contact
                        WHERE username IS NOT NULL AND (delete_flag IS NULL OR delete_flag = 0)
                        ORDER BY COALESCE(NULLIF(remark,''), nick_name, username) COLLATE NOCASE"""
                 ).mapNotNull { row ->
                     val username = row["username"] as? String ?: return@mapNotNull null
-                    val remark = row["remark"] as? String
-                    val nick = row["nick_name"] as? String
+                    val remark = (row["remark"] as? String)?.takeIf { it.isNotBlank() }
+                    val nick = (row["nick_name"] as? String)?.takeIf { it.isNotBlank() }
+                    val alias = (row["alias"] as? String)?.takeIf { it.isNotBlank() }
+                    val description = (row["description"] as? String)?.takeIf { it.isNotBlank() }
                     val fallback = if (username.endsWith("@chatroom", ignoreCase = true)) "群聊" else username
                     ContactDto(
                         username = username,
-                        displayName = remark?.takeIf { it.isNotBlank() } ?: nick?.takeIf { it.isNotBlank() } ?: fallback,
+                        displayName = remark ?: nick ?: fallback,
                         localType = (row["local_type"] as? Number)?.toInt(),
                         avatarMd5 = row["head_img_md5"] as? String,
+                        remark = remark,
+                        nickname = nick,
+                        alias = alias,
+                        description = description,
+                        pinyin = pinyinColumns
+                            .mapNotNull { row[it] as? String }
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                            .ifBlank { null },
                     )
                 }
             }.onFailure { e -> log.warn("联系人查询失败: {}", e.message) }.getOrDefault(emptyList())

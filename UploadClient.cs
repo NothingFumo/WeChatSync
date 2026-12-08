@@ -118,8 +118,16 @@ namespace WeChatSync
             using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeoutCts.CancelAfter(_fileTimeout);
+                // 断点续传：先问服务端已落哪些分片，避免中断后整文件重传
+                var received = await QueryReceivedChunksAsync(uploadId, timeoutCts.Token).ConfigureAwait(false);
                 for (var index = 0; index < total; index++)
                 {
+                    // 已落分片跳过；但末片始终重发——服务端的组装动作挂在末片上，
+                    // 若上次末片已落却未组装成功，跳过就永远不会补组。
+                    if (index != total - 1 && received.Contains(index))
+                    {
+                        continue;
+                    }
                     var offset = (long)index * size;
                     var length = (int)Math.Min(size, file.Length - offset);
                     var buffer = new byte[length];
@@ -157,6 +165,52 @@ namespace WeChatSync
                 }
             }
             return true;
+        }
+
+        /// <summary>
+        /// 查询服务端已落分片（`HEAD /api/sync/files` + `X-Upload-Id`，
+        /// 响应头 `X-Chunk-Received` 形如 "0,1,2"）。
+        /// 服务端不支持或网络异常时返回空集，退化为整文件重传——不影响正确性。
+        /// </summary>
+        private async Task<HashSet<int>> QueryReceivedChunksAsync(string uploadId, CancellationToken cancellationToken)
+        {
+            var received = new HashSet<int>();
+            try
+            {
+                using (var request = new HttpRequestMessage(HttpMethod.Head, _uploadUri))
+                {
+                    request.Headers.Add("X-Upload-Id", uploadId);
+                    ApplyAuthHeader(request);
+                    using (var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false))
+                    {
+                        if (!response.IsSuccessStatusCode)
+                        {
+                            return received;
+                        }
+                        IEnumerable<string> values;
+                        if (!response.Headers.TryGetValues("X-Chunk-Received", out values))
+                        {
+                            return received;
+                        }
+                        foreach (var value in values)
+                        {
+                            foreach (var part in value.Split(','))
+                            {
+                                int index;
+                                if (int.TryParse(part.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out index))
+                                {
+                                    received.Add(index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 服务端异常 / 超时：按未上传处理
+            }
+            return received;
         }
 
         /// <summary>上传 tar 批包（大量小文件合并，服务端解包落盘）。</summary>

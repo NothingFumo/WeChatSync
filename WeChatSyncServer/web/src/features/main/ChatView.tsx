@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChevronLeft, Copy, ImageOff, MapPin, MessagesSquare, Mic, Search } from 'lucide-react'
 import { api } from '@/lib/api'
 import { extractXmlValue, fmtDay } from '@/lib/format'
+import { splitHighlight } from '@/lib/highlight'
 import type { Message, MessagePage, RevokeMode, Session } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { Avatar } from '@/components/Avatar'
@@ -306,6 +307,7 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
                 onImage={setLightbox}
                 showTime={showTime}
                 onOpen={query ? () => openContext(message) : undefined}
+                query={query}
                 highlight={!!query && index === hitIndex}
               />
             )
@@ -324,10 +326,11 @@ interface MessageRowProps {
   onImage: (src: string) => void
   showTime?: boolean
   onOpen?: () => void
+  query?: string
   highlight?: boolean
 }
 
-function MessageRow({ message, session, wxid, onImage, showTime, onOpen, highlight }: MessageRowProps) {
+function MessageRow({ message, session, wxid, onImage, showTime, onOpen, query, highlight }: MessageRowProps) {
   const mine = message.isSend
   const sender = message.sender ?? '?'
   const senderName = message.senderDisplayName || sender
@@ -353,7 +356,7 @@ function MessageRow({ message, session, wxid, onImage, showTime, onOpen, highlig
         {!mine && senderName !== session.username ? (
           <div className="mb-1 px-1 text-left text-xs text-wx-muted">{senderName}</div>
         ) : null}
-        <MessageBody message={message} session={session} wxid={wxid} mine={mine} onImage={onImage} />
+        <MessageBody message={message} session={session} wxid={wxid} mine={mine} onImage={onImage} query={query} />
         <div className={cn('mt-1 flex items-center gap-2 px-1 text-[11px] text-wx-hint', mine && 'justify-end')}>
           {showTime ? <span>{fmtDay(message.createTime)}</span> : null}
           <button
@@ -375,9 +378,11 @@ interface MessageBodyProps {
   wxid: string
   mine: boolean
   onImage: (src: string) => void
+  /** 搜索词；非空时把正文里的命中片段标出来。 */
+  query?: string
 }
 
-function MessageBody({ message, session, wxid, mine, onImage }: MessageBodyProps) {
+function MessageBody({ message, session, wxid, mine, onImage, query }: MessageBodyProps) {
   const bubble = cn(
     'relative inline-block max-w-full whitespace-pre-wrap break-words rounded px-3 py-2 text-left text-[15px] leading-[1.45]',
     mine
@@ -399,7 +404,19 @@ function MessageBody({ message, session, wxid, mine, onImage }: MessageBodyProps
   const kind = message.kind ?? inferKind(message)
 
   if (kind === 'text') {
-    return <div className={bubble}>{message.content ?? ''}</div>
+    return (
+      <div className={bubble}>
+        {splitHighlight(message.content ?? '', query).map((segment, index) =>
+          segment.hit ? (
+            <mark key={index} className="rounded-[2px] bg-[#ffe08a] px-[1px] text-inherit">
+              {segment.text}
+            </mark>
+          ) : (
+            <span key={index}>{segment.text}</span>
+          ),
+        )}
+      </div>
+    )
   }
 
   if (kind === 'image' && message.imageMd5) {

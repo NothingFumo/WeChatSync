@@ -69,6 +69,8 @@ export interface Contact {
   nickname?: string | null
   alias?: string | null
   description?: string | null
+  /** 微信预计算的拼音（全拼 + 首字母，含备注），供拼音搜索。 */
+  pinyin?: string | null
 }
 
 export interface Profile {

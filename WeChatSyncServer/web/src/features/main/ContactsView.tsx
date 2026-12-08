@@ -20,10 +20,17 @@ export function ContactsView({ wxid }: { wxid: string }) {
   }, [wxid])
 
   const keyword = query.trim().toLowerCase()
+  // 拼音列形如 "zhangsan zs"，输入带空格时按去空格比较，做到 "zhang san" / "zs" 都能命中
+  const compact = keyword.replace(/\s+/g, '')
+  const matches = (value?: string | null) => {
+    if (!value) return false
+    const text = value.toLowerCase()
+    return text.includes(keyword) || text.replace(/\s+/g, '').includes(compact)
+  }
   const filtered = keyword
     ? contacts.filter((contact) =>
-        [contact.displayName, contact.alias, contact.username, contact.remark, contact.nickname, contact.description]
-          .some((value) => (value ?? '').toLowerCase().includes(keyword)),
+        [contact.displayName, contact.alias, contact.username, contact.remark, contact.nickname, contact.description, contact.pinyin]
+          .some(matches),
       )
     : contacts
 
@@ -38,7 +45,7 @@ export function ContactsView({ wxid }: { wxid: string }) {
           <Input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索联系人/备注/微信号"
+            placeholder="搜索联系人/备注/微信号/拼音"
             className="h-8 bg-white pl-8"
           />
         </div>

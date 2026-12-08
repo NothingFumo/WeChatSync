@@ -9,13 +9,19 @@ namespace WeChatSync
     /// <summary>
     /// 文件同步 checkpoint：Length + LastWriteTimeUtc 双因子，仅在上传成功（2xx）后推进。
     /// 持久化格式：Length\tLastWriteUtcTicks\tCheckpointKey（每行一个文件）。
+    ///
+    /// 落盘策略：变更累积 100 次立即写，或每 10s 定时刷一次，Dispose 时再刷一次。
+    /// 原实现只有"满 100 次"一条路径——同步节奏慢（历史 backlog 每 20 个文件停 200ms）
+    /// 时可能几十分钟不落盘，进程被杀就丢掉整段进度，下次启动全量重扫重传。
     /// </summary>
-    public sealed class SyncCheckpointStore
+    public sealed class SyncCheckpointStore : IDisposable
     {
         private readonly object _syncRoot = new object();
         private readonly string _path;
         private Dictionary<string, CheckpointEntry> _entries;
         private int _dirtyCount;
+        private readonly System.Threading.Timer _flushTimer;
+        private bool _disposed;
 
         private sealed class CheckpointEntry
         {
@@ -27,6 +33,34 @@ namespace WeChatSync
         {
             _path = path;
             Load();
+            // 每 10s 兜底刷盘；仅在有待写变更时真正落盘
+            _flushTimer = new System.Threading.Timer(_ => FlushIfDirty(), null,
+                TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        }
+
+        private void FlushIfDirty()
+        {
+            lock (_syncRoot)
+            {
+                if (_disposed || _dirtyCount == 0) return;
+                _dirtyCount = 0;
+                Persist();
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_syncRoot)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try { _flushTimer.Dispose(); } catch { }
+                if (_dirtyCount > 0)
+                {
+                    _dirtyCount = 0;
+                    Persist();
+                }
+            }
         }
 
         public bool IsUpToDate(string key, long length, DateTime lastWriteUtc)

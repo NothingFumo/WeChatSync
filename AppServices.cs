@@ -136,6 +136,11 @@ namespace WeChatSync
                 _uploadClient.Dispose();
                 _uploadClient = null;
             }
+            if (_checkpoint != null)
+            {
+                _checkpoint.Dispose();
+                _checkpoint = null;
+            }
         }
     }
 }

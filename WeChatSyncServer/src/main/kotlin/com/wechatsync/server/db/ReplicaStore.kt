@@ -5,17 +5,42 @@ import org.slf4j.LoggerFactory
 import java.io.Closeable
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * 加密重建库的唯一 seam：调用方只说“哪个账号、哪个库相对路径”。
  * key 解析、路径映射、SQLCipher 参数（只读、FTS tokenizer）都在 implementation 内，
  * 同步写入与网页读取跨同一个 interface。
+ *
+ * ## 只读连接池
+ *
+ * SQLCipher 打开一次的成本≈一次页面解密（实测 190ms+，与库大小无关而与首页数量相关），
+ * 而网页一次请求要跨 11 个 message_*.db 聚合。逐请求新建连接会把一次列表请求推到 2s 级。
+ * 因此只读句柄按 (账号, 库路径) 复用：`close()` 不再关闭底层连接，而是归还池；
+ * 连接由本对象持有，进程内生命周期。
+ *
+ * 并发安全：sqlite3 连接非线程安全，池化句柄自带互斥锁串行化访问
+ * （网页查询是短查询，串行化代价远低于重复打开）。
  */
 class ReplicaStore(
     private val layout: StorageLayout,
     private val keyProvider: (String) -> String?,
 ) {
     private val log = LoggerFactory.getLogger("ReplicaStore")
+
+    /** 池化只读连接：`lastUsedMs` 仅用于观测，不做主动淘汰（库数=账号数×11，量级可控）。 */
+    private class Pooled(val db: SqlcipherDb) {
+        val lock = ReentrantLock()
+        @Volatile var lastUsedMs: Long = System.currentTimeMillis()
+    }
+
+    private val pool = ConcurrentHashMap<String, Pooled>()
+    private val poolLock = Any()
+
+    /** 表 → 所在 message_*.db 的索引：避免为每条命中逐库 `hasTable` 探测。 */
+    private val tableIndex = ConcurrentHashMap<String, Path>()
 
     fun openRead(wxid: String, dbRelativePath: String): ReplicaHandle? {
         val path = layout.resolveDbTarget(wxid, dbRelativePath) ?: return null
@@ -25,10 +50,17 @@ class ReplicaStore(
     fun openReadPath(wxid: String, path: Path): ReplicaHandle? {
         if (!Files.isRegularFile(path)) return null
         val key = keyProvider(wxid) ?: return null
-        val isFts = path.toString().replace('\\', '/').contains("message_fts.db")
-        return runCatching {
-            ReplicaHandle(SqlcipherDb.open(path, key, readOnly = true, registerTokenizer = isFts))
-        }.onFailure { log.warn("打开加密库失败 {}: {}", path.fileName, it.message) }.getOrNull()
+        val poolKey = wxid + "|" + path.toAbsolutePath()
+        val pooled = pool[poolKey] ?: synchronized(poolLock) {
+            pool[poolKey] ?: runCatching {
+                val isFts = path.toString().replace('\\', '/').contains("message_fts.db")
+                Pooled(SqlcipherDb.open(path, key, readOnly = true, registerTokenizer = isFts))
+            }.onFailure {
+                log.warn("打开加密库失败 {}: {}", path.fileName, it.message)
+            }.getOrNull()?.also { pool[poolKey] = it }
+        } ?: return null
+        pooled.lastUsedMs = System.currentTimeMillis()
+        return ReplicaHandle(pooled.db, pooled.lock)
     }
 
     /** 返回实际写入行数；路径非法或缺少 dbKey 返回 null。 */
@@ -50,19 +82,54 @@ class ReplicaStore(
             }
         }.getOrDefault(emptyList())
     }
+
+    /**
+     * 定位某张消息表所在的库：先查索引，未命中再逐库 `hasTable` 探测并回填。
+     * 消息表按 md5 分片写入固定库，索引一旦建立长期有效。
+     */
+    fun messageDbForTable(wxid: String, table: String): Path? {
+        val indexKey = wxid + "|" + table
+        val cached = tableIndex[indexKey]
+        if (cached != null) {
+            if (Files.isRegularFile(cached)) return cached
+            tableIndex.remove(indexKey)
+        }
+        for (path in listMessageDbs(wxid)) {
+            val handle = openReadPath(wxid, path) ?: continue
+            if (handle.hasTable(table)) {
+                tableIndex[indexKey] = path
+                return path
+            }
+        }
+        return null
+    }
 }
 
-/** 只读句柄：调用方拿到查询能力，不接触 key/路径/打开参数。 */
-class ReplicaHandle internal constructor(private val db: SqlcipherDb) : Closeable {
-    fun query(sql: String, params: List<Any?> = emptyList()): List<Map<String, Any?>> = db.query(sql, params)
+/**
+ * 只读句柄：调用方拿到查询能力，不接触 key/路径/打开参数。
+ *
+ * 池化构造时 `close()` 是空操作——底层连接由 [ReplicaStore] 持有并跨请求复用；
+ * 非池化构造（测试/临时）仍按普通 Closeable 关闭。
+ */
+class ReplicaHandle internal constructor(
+    private val db: SqlcipherDb,
+    private val lock: ReentrantLock?,
+    private val pooled: Boolean = true,
+) : Closeable {
+    fun query(sql: String, params: List<Any?> = emptyList()): List<Map<String, Any?>> =
+        withLock { db.query(sql, params) }
 
-    fun queryOne(sql: String, params: List<Any?> = emptyList()): Map<String, Any?>? = db.queryOne(sql, params)
+    fun queryOne(sql: String, params: List<Any?> = emptyList()): Map<String, Any?>? =
+        withLock { db.queryOne(sql, params) }
 
     fun hasTable(table: String): Boolean = runCatching {
         queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
     }.getOrDefault(false)
 
+    private inline fun <T> withLock(block: () -> T): T =
+        if (lock != null) lock.withLock { block() } else block()
+
     override fun close() {
-        db.close()
+        if (!pooled) db.close()
     }
 }

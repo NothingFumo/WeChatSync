@@ -7,8 +7,10 @@ import com.wechatsync.server.storage.StorageLayout
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.header
 import io.ktor.server.request.receiveChannel
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.head
 import io.ktor.server.routing.post
 import io.ktor.utils.io.core.readBytes
 import io.ktor.utils.io.readRemaining
@@ -76,6 +78,37 @@ fun Route.fileSyncRoutes(
         }
     }
     chunkLocks.clear() // 清理后残留锁全部失效
+
+    /**
+     * HEAD /api/sync/files:断点续传进度查询(仅读,无副作用)。
+     *
+     * 请求头 `X-Upload-Id`;响应头 `X-Chunk-Received` 为已落分片索引的逗号分隔列表。
+     * 客户端据此跳过已传分片——原实现中断后从 index=0 全量重传。
+     * 未携带该头的客户端不带该头,行为不变。
+     */
+    head("/files") {
+        val uploadId = call.request.header("X-Upload-Id")?.trim()
+        if (uploadId.isNullOrEmpty() || !StorageLayout.UPLOAD_ID_PATTERN.matches(uploadId)) {
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少或非法 X-Upload-Id"))
+            return@head
+        }
+        val chunkDir = uploadsDir.resolve(uploadId).normalize()
+        if (!chunkDir.startsWith(uploadsDir.normalize())) {
+            call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法分片路径"))
+            return@head
+        }
+        val received: List<Int> = runCatching {
+            if (!Files.isDirectory(chunkDir)) {
+                emptyList<Int>()
+            } else {
+                Files.list(chunkDir).use { stream -> stream.toList() }
+                    .mapNotNull { it.fileName.toString().removeSuffix(".part").toIntOrNull() }
+                    .sorted()
+            }
+        }.getOrDefault(emptyList<Int>())
+        call.response.header("X-Chunk-Received", received.joinToString(","))
+        call.respond(HttpStatusCode.NoContent)
+    }
 
     post("/files") {
         val account = call.request.header("X-Account")?.trim().orEmpty()

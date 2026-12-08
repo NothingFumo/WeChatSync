@@ -304,7 +304,11 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         val perDb = mutableListOf<List<MessageDto>>()
         val revokeRefs = mutableListOf<Pair<MessageDto, Long>>()
 
-        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+        // 表名按 md5 分片落入唯一一个 message_*.db：索引命中即直取，未命中再回退全库探测
+        val indexedDb = replicaStore.messageDbForTable(wxid, table)
+        val candidates = if (indexedDb != null) listOf(indexedDb) else replicaStore.listMessageDbs(wxid)
+
+        for (dbPath in candidates) {
             val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 if (!c.hasTable(table)) return@use
@@ -634,7 +638,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 if (messages.size >= limit) break
                 if (maxIndexed > 0 && hit.messageLocalId > maxIndexed) continue
                 val username = sessionNames[hit.sessionId] ?: continue
-                val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked) ?: continue
+                val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked, contacts) ?: continue
                 if (kind != null && kind != "all" && msg.kind != kind) continue
                 if (!sender.isNullOrBlank() && msg.sender != sender) continue
                 if (from != null && msg.createTime < from) continue
@@ -659,9 +663,12 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         localId: Long,
         myRowId: Long?,
         includeRevoked: Boolean,
+        contactMap: Map<String, ContactMeta> = contactMeta(wxid),
     ): MessageDto? {
         val table = "Msg_${md5Hex(sessionUsername)}"
-        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+        val indexedDb = replicaStore.messageDbForTable(wxid, table)
+        val candidates = if (indexedDb != null) listOf(indexedDb) else replicaStore.listMessageDbs(wxid)
+        for (dbPath in candidates) {
             val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 if (!c.hasTable(table)) return@use
@@ -672,12 +679,12 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         listOf(localId),
                     )
                 }.getOrNull()
-                if (row != null) return rowToMessage(row, myRowId, table, c, contactMeta(wxid))
+                if (row != null) return rowToMessage(row, myRowId, table, c, contactMap)
             }
         }
         if (!includeRevoked) return null
         val archive = "_wcs_anti_revoke_archive_$table"
-        for (dbPath in replicaStore.listMessageDbs(wxid)) {
+        for (dbPath in candidates) {
             val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
                 if (!c.hasTable(archive)) return@use
@@ -688,7 +695,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         listOf(localId),
                     )
                 }.getOrNull()
-                if (row != null) return rowToMessage(row, myRowId, table, c, contactMeta(wxid))
+                if (row != null) return rowToMessage(row, myRowId, table, c, contactMap)
             }
         }
         return null

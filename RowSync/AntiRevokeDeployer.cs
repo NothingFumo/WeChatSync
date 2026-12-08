@@ -146,6 +146,13 @@ namespace WeChatSync.RowSync
                     {
                         DeploySnsArchive(connection.GetDatabase(snsDbPath), result);
                     }
+
+                    // 会话库：SessionTable 删除墓碑（"删除会话"在 rowid 水位里完全不可见）
+                    var sessionTableDbPath = Path.Combine(accountDirectory, "db_storage", "session", "session.db");
+                    if (File.Exists(sessionTableDbPath))
+                    {
+                        DeploySessionTombstone(connection.GetDatabase(sessionTableDbPath), result);
+                    }
                 }
             }
             catch (SqlcipherException)
@@ -225,6 +232,67 @@ namespace WeChatSync.RowSync
                 result.Installed++;
                 result.Tables++;
             }
+        }
+
+        /// <summary>
+        /// 会话删除墓碑：`SessionTable` 行被删除时，`AFTER DELETE` 触发器往
+        /// `_wcs_tombstone_session` 追加一行 (username, deleted_at)。
+        ///
+        /// 为什么需要：行级同步只读 `rowid > 游标` 的**新增行**，删除不会产生任何新行，
+        /// 服务端因此永远留着已删除的会话。墓碑把"删除"翻译成一次插入，走同一条同步
+        /// 通道到达服务端，服务端据此删掉对应会话。
+        ///
+        /// 归档触发器：触发器是 AFTER DELETE，删除照常提交；不 RAISE、不改原行、
+        /// 不触碰微信的表结构（只新增一张自己的墓碑表）。
+        /// </summary>
+        private void DeploySessionTombstone(IntPtr db, AccountDeployResult result)
+        {
+            const string sourceTable = "SessionTable";
+            const string tombstoneTable = "_wcs_tombstone_session";
+            const string triggerName = "wcs_tombstone_capture_delete_session";
+
+            // 源表不存在（老版本库/未登录账号）时跳过
+            var exists = SqlcipherInterop.Query(db,
+                "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='" + sourceTable + "' LIMIT 1");
+            if (exists.Count == 0)
+            {
+                return;
+            }
+            // username 是会话的业务主键；缺列则跳过，避免触发器写入 NULL
+            var columns = GetColumnNames(db, sourceTable);
+            if (!columns.Contains("username", StringComparer.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var error = SqlcipherInterop.Execute(db,
+                "CREATE TABLE IF NOT EXISTS " + QuoteIdentifier(tombstoneTable) + " (" +
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                "username TEXT NOT NULL, " +
+                "deleted_at INTEGER NOT NULL)");
+            if (error != null)
+            {
+                result.Failed++;
+                return;
+            }
+
+            var triggerSql =
+                "DROP TRIGGER IF EXISTS " + QuoteIdentifier(triggerName) + "; " +
+                "CREATE TRIGGER " + QuoteIdentifier(triggerName) +
+                " AFTER DELETE ON " + QuoteIdentifier(sourceTable) +
+                " FOR EACH ROW BEGIN " +
+                "INSERT INTO " + QuoteIdentifier(tombstoneTable) + " (username, deleted_at) " +
+                "VALUES (OLD.username, CAST(strftime('%s','now') AS INTEGER)); " +
+                "END";
+            error = SqlcipherInterop.Execute(db, triggerSql);
+            if (error != null)
+            {
+                result.Failed++;
+                return;
+            }
+
+            result.Installed++;
+            result.Tables++;
         }
 
         /// <summary>

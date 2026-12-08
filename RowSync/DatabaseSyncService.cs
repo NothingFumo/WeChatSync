@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -56,6 +56,80 @@ namespace WeChatSync.RowSync
             _worker = Task.Run(() => WorkerLoop());
             var todayThread = new Thread(TodayLoop) { IsBackground = true, Name = "TodayPrioritySync" };
             todayThread.Start();
+            var reconcileThread = new Thread(ReconcileLoop) { IsBackground = true, Name = "SmallTableReconcile" };
+            reconcileThread.Start();
+        }
+
+        /// <summary>
+        /// 小表周期性重读：contact.db / session.db 的更新是**原地 UPDATE**（改备注、
+        /// delete_flag、未读数、最后消息），rowid 水位只读新增行，读不到这些变化。
+        /// 这两张表体量小（实测 contact 2.9k 行、session 300 行），定期重置游标全量重读
+        /// 比在微信库里装全量变更日志便宜得多，且不触碰微信的写入路径。
+        /// </summary>
+        private static readonly string[] SmallTableDatabases =
+        {
+            "db_storage/contact/contact.db",
+            "db_storage/session/session.db",
+        };
+
+        private static readonly TimeSpan ReconcileInterval = TimeSpan.FromMinutes(30);
+
+        private void ReconcileLoop()
+        {
+            while (!_cancellation.IsCancellationRequested)
+            {
+                try
+                {
+                    if (_keyStore.Snapshot().Count > 0) break;
+                }
+                catch
+                {
+                }
+                Thread.Sleep(TimeSpan.FromSeconds(5));
+            }
+
+            while (!_cancellation.IsCancellationRequested)
+            {
+                try
+                {
+                    RequestSmallTableReconcile();
+                }
+                catch
+                {
+                }
+                if (_cancellation.Token.WaitHandle.WaitOne(ReconcileInterval))
+                {
+                    return;
+                }
+            }
+        }
+
+        /// <summary>把 contact/session 两张小表排入重读（重置游标 → 全量再读一遍）。</summary>
+        public void RequestSmallTableReconcile()
+        {
+            var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
+            if (root == null) return;
+            foreach (var account in AccountDiscovery.DiscoverAccounts(root))
+            {
+                foreach (var relative in SmallTableDatabases)
+                {
+                    var path = Path.Combine(account.DirectoryPath, relative.Replace('/', '\\'));
+                    if (!File.Exists(path)) continue;
+                    var item = BuildItem(account.Wxid, relative, path);
+                    if (item == null) continue;
+                    item.Mode = "reconcile";
+                    // 先重置游标再入队：即使入队去重命中，下一轮也会读到全量
+                    _cursorStore.ResetDatabase(account.Wxid, relative);
+                    var key = ItemKey(item);
+                    lock (_syncRoot)
+                    {
+                        if (_known.Add(key))
+                        {
+                            _pending.Add(item);
+                        }
+                    }
+                }
+            }
         }
 
         /// <summary>当日消息优先通道：启动后立即跑一轮，之后每天 0 点后重跑。</summary>
@@ -264,7 +338,9 @@ namespace WeChatSync.RowSync
         private async Task ProcessItem(SqlcipherRowReader reader, DatabaseSyncItem item, CancellationToken token)
         {
             var today = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase);
-            var batchSize = today ? _config.DatabaseRowBatchSize : _config.DatabaseBacklogBatchSize;
+            // 小表重读是一次性的全量补齐，走快通道（大 batch、短间隔）尽快追上
+            var fast = today || string.Equals(item.Mode, "reconcile", StringComparison.OrdinalIgnoreCase);
+            var batchSize = fast ? _config.DatabaseRowBatchSize : _config.DatabaseBacklogBatchSize;
             while (!token.IsCancellationRequested)
             {
                 // 长连接复用：连接失效（微信重启/文件锁）时重建，避免每批 KDF 重派生
@@ -331,7 +407,7 @@ namespace WeChatSync.RowSync
                     return;
                 }
                 // 当日优先尽快追上；历史消息后台慢速推进
-                await Task.Delay(today ? _config.DatabaseTodayDelay : _config.DatabaseBacklogDelay, token)
+                await Task.Delay(fast ? _config.DatabaseTodayDelay : _config.DatabaseBacklogDelay, token)
                     .ConfigureAwait(false);
             }
         }

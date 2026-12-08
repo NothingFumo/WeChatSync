@@ -72,6 +72,21 @@ class FtsSearchTest {
         assertEquals(9001L, page.messages[0].serverId)
     }
 
+    @Test
+    fun `查询语法字符按字面量处理而不炸掉搜索`() {
+        val layout = seed()
+        val queries = WebQueries(layout, ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey })
+
+        // 未转义时 `"` 会让 FTS5 prepare 失败，异常被吞后表现为"搜不到"
+        val quoted = queries.search(wxid, "\"hello", friend, null, 10, false)
+        assertEquals(1, quoted.messages.size, "双引号应作为字面量")
+
+        // `-`、`*` 在 FTS5 里是语法符号；转义后按字面量处理：
+        // "hello-" 丢掉尾部标点仍命中；"hel*" 是字面量 hel，不构成前缀匹配
+        assertEquals(1, queries.search(wxid, "hello-", friend, null, 10, false).messages.size)
+        assertEquals(0, queries.search(wxid, "hel*", friend, null, 10, false).messages.size, "星号不应被当成前缀通配")
+    }
+
     private fun md5(input: String): String {
         val md = java.security.MessageDigest.getInstance("MD5")
         return md.digest(input.toByteArray()).joinToString("") { "%02x".format(it) }

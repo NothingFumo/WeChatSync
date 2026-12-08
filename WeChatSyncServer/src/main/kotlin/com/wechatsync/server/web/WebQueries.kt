@@ -565,6 +565,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         to: Long? = null,
     ): MessagePage {
         if (q.isBlank()) return MessagePage(emptyList(), null)
+        val match = escapeFtsQuery(q) ?: return MessagePage(emptyList(), null)
         val fts = replicaStore.openRead(wxid, "db_storage/message/message_fts.db")
             ?: return MessagePage(emptyList(), null)
 
@@ -596,9 +597,11 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     append("WHERE ${quote(table)} MATCH ?")
                     if (sessionRowId != null) append(" AND a.session_id = ?")
                     if (before != null) append(" AND a.sort_seq < ?")
+                    // 排序保持时间倒序：会话内搜索在微信原生里就是"最近优先"，
+                    // 且分页游标就是 sort_seq——改成 bm25 排序会让 before 游标失效。
                     append(" ORDER BY a.sort_seq DESC LIMIT ?")
                 }
-                val params = mutableListOf<Any?>(q)
+                val params = mutableListOf<Any?>(match)
                 if (sessionRowId != null) params += sessionRowId
                 if (before != null) params += before
                 params += limit
@@ -975,6 +978,27 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
 
     private fun quote(identifier: String): String =
         "\"" + identifier.replace("\"", "\"\"") + "\""
+
+    /**
+     * 把用户输入转成 FTS5 MATCH 表达式。
+     *
+     * 原始输入直接进 `MATCH ?` 时，`-`、`*`、`"`、`(`、`AND`/`NEAR` 等会被当成查询语法，
+     * 轻则语义漂移（`a-b` 变成"含 a 不含 b"），重则 prepare 失败——而调用方 `runCatching`
+     * 把异常吞成"没有结果"，用户看到的是搜索失灵。
+     *
+     * 处理：按空白切词，每个词用双引号包裹（内部引号翻倍）后以隐式 AND 连接。
+     * 双引号在 FTS5 里是 phrase，对 MMFtsTokenizer（CJK 逐字分词）等价于"这些字相邻"，
+     * 与微信原生搜索的语义一致。
+     */
+    private fun escapeFtsQuery(raw: String): String? {
+        val tokens = raw.trim().take(200).split(WHITESPACE).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return null
+        return tokens.joinToString(" ") { "\"" + it.replace("\"", "\"\"") + "\"" }
+    }
+
+    private companion object {
+        private val WHITESPACE = Regex("""\s+""")
+    }
 
     /** wxid_xxx_203d → wxid_xxx(去掉 4 位随机后缀) */
     private fun cleanWxid(accountId: String): String? {

@@ -586,6 +586,23 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 0L
             }
 
+            // 过滤必须发生在 MATCH 的结果集上再分页；先取一页再在程序里筛，会少消息、
+            // 页数也会乱。v4 虚表列：message_local_id / sort_seq / local_type /
+            // session_id / sender_id / create_time（秒），全部可直接用于 WHERE。
+            val kindTypes = localTypesForKind(kind)
+            val needsPostFilter = kind in setOf("card", "file", "link", "quote")
+            val senderRowId = sender?.takeIf { it.isNotBlank() }?.let { name ->
+                (fdb.queryOne("SELECT rowid AS rid FROM name2id WHERE username = ? LIMIT 1", listOf(name))
+                    ?.get("rid") as? Number)?.toLong()
+            }
+            // 指定的发送者在 name2id 里不存在 → 不可能有命中
+            if (!sender.isNullOrBlank() && senderRowId == null) {
+                return@use MessagePage(emptyList(), null)
+            }
+            // 49 系（文件/卡片/链接/引用）在索引里同属 local_type=49，细分只能在回查后做，
+            // 因此放宽取数再裁剪；其余类型都已下推，按 limit 取即可
+            val fetchLimit = if (needsPostFilter) limit * 4 else limit
+
             val hits = ArrayList<FtsHit>()
             for (shard in 0..3) {
                 val table = "message_fts_v4_$shard"
@@ -597,6 +614,16 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     append("WHERE ${quote(table)} MATCH ?")
                     if (sessionRowId != null) append(" AND a.session_id = ?")
                     if (before != null) append(" AND a.sort_seq < ?")
+                    // _range 只覆盖已索引区间；越界命中在回查时会落空，提前裁掉
+                    if (maxIndexed > 0) append(" AND a.message_local_id <= ?")
+                    // 时间范围用 create_time（秒）而非 sort_seq：两者实测可差数十秒
+                    if (from != null) append(" AND s.create_time >= ?")
+                    if (to != null) append(" AND s.create_time <= ?")
+                    if (senderRowId != null) append(" AND s.sender_id = ?")
+                    if (kindTypes != null) {
+                        // 只比低 16 位：索引里存的是建索引那一刻的 local_type，可能带高位标志
+                        append(" AND (s.local_type & 65535) IN (").append(kindTypes.joinToString(",")).append(")")
+                    }
                     // 排序保持时间倒序：会话内搜索在微信原生里就是"最近优先"，
                     // 且分页游标就是 sort_seq——改成 bm25 排序会让 before 游标失效。
                     append(" ORDER BY a.sort_seq DESC LIMIT ?")
@@ -604,7 +631,11 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 val params = mutableListOf<Any?>(match)
                 if (sessionRowId != null) params += sessionRowId
                 if (before != null) params += before
-                params += limit
+                if (maxIndexed > 0) params += maxIndexed
+                if (from != null) params += from
+                if (to != null) params += to
+                if (senderRowId != null) params += senderRowId
+                params += fetchLimit
                 runCatching { fdb.query(sql, params) }
                     .onFailure { e -> log.warn("搜索分片失败 {}: {}", table, e.message) }
                     .getOrDefault(emptyList())
@@ -617,8 +648,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                     }
             }
 
-            val filtered = kind != null || !sender.isNullOrBlank() || from != null || to != null
-            val top = hits.sortedByDescending { it.sortSeq }.take(if (filtered) limit * 4 else limit)
+            val top = hits.sortedByDescending { it.sortSeq }.take(fetchLimit)
             val sessionNames = HashMap<Long, String>()
             val sids = top.map { it.sessionId }.distinct()
             if (sids.isNotEmpty()) {
@@ -639,13 +669,10 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             val messages = ArrayList<MessageDto>(top.size)
             for (hit in top) {
                 if (messages.size >= limit) break
-                if (maxIndexed > 0 && hit.messageLocalId > maxIndexed) continue
                 val username = sessionNames[hit.sessionId] ?: continue
                 val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked, contacts) ?: continue
-                if (kind != null && kind != "all" && msg.kind != kind) continue
-                if (!sender.isNullOrBlank() && msg.sender != sender) continue
-                if (from != null && msg.createTime < from) continue
-                if (to != null && msg.createTime > to) continue
+                // 49 系细分（文件/卡片/链接/引用）只能回查后判断；其余类型已在 SQL 里过滤
+                if (needsPostFilter && msg.kind != kind) continue
                 messages += msg.copy(
                     sessionUsername = username,
                     sessionDisplayName = contacts[username]?.name ?: username,
@@ -990,6 +1017,23 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
      * 双引号在 FTS5 里是 phrase，对 MMFtsTokenizer（CJK 逐字分词）等价于"这些字相邻"，
      * 与微信原生搜索的语义一致。
      */
+    /**
+     * kind → 索引里的 local_type 集合。返回 null 表示不按类型过滤。
+     * `card` / `file` / `link` / `quote` 在微信里同属 local_type=49，只能回查后细分。
+     */
+    private fun localTypesForKind(kind: String?): List<Int>? = when (kind?.lowercase()) {
+        null, "", "all" -> null
+        "text" -> listOf(1)
+        "image" -> listOf(3)
+        "voice" -> listOf(34)
+        "video" -> listOf(43)
+        "card", "file", "link", "quote" -> listOf(49)
+        "emoji" -> listOf(47)
+        "location" -> listOf(48)
+        "system" -> listOf(10000, 10002)
+        else -> null
+    }
+
     private fun escapeFtsQuery(raw: String): String? {
         val tokens = raw.trim().take(200).split(WHITESPACE).filter { it.isNotBlank() }
         if (tokens.isEmpty()) return null

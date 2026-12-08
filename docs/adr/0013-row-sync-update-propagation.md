@@ -1,0 +1,35 @@
+# 行级同步：不装全量变更日志，改用小表周期性重读 + 服务端业务主键 upsert
+
+前期调研记录 推荐「库内触发器变更日志 + rowid 兜底」作为增量主路径。本轮重新评估后**不采纳全量变更日志**，改为更便宜的替代方案，并记录不做的理由。
+
+- **Status**: accepted
+- **Considered Options**:
+  - **全量 `_wcs_change_log`（AFTER INSERT/UPDATE/DELETE 三触发器）**：否决。消息表写入是微信最热的路径，每个 INSERT 多一次库内写；而它解决的问题在本项目里大半已由上一条 ADR（库内 `BEFORE DELETE` 归档）覆盖。
+  - **只给需要捕获删除的表装 DELETE 触发器**：删消息已由归档触发器覆盖；`contact` / `SessionTable` 的"删除"其实是 `delete_flag` / `is_hidden` 这类**标志位 UPDATE**，DELETE 触发器同样捕获不到。
+  - **小表周期性整表重读 + 服务端按业务主键 upsert（采纳）**。
+- **Consequences**:
+
+## 真正的缺口是 UPDATE，不是 DELETE
+
+`DatabaseRowReader` 只读 `rowid > cursor`，**只覆盖 INSERT**。微信侧改备注、置 `delete_flag`、更新未读数与会话摘要都是原地 UPDATE，rowid 不变，因此永远到不了服务器。而 `_sync_meta` 的 `(表, rowid)` 永久去重又让"重读整表"也失效——重读的行被当成"已同步"跳过。
+
+## 决策
+
+1. **客户端**：`contact.db` / `session.db` 每 30 分钟重置游标、整表重读（`DatabaseSyncService.ReconcileLoop`）。这两张表体量小（实测 contact 2,873 行 / session 317 行），成本远低于在微信库里装触发器，也不触碰微信的写入路径。
+2. **服务端**：没有 `server_id` 的表按业务主键幂等——优先 `id`（contact 的自增主键），其次 `username`（SessionTable / biz_info）；命中既有行就 UPDATE。
+3. **去重收窄**：`_sync_meta` 的 (表,rowid) 永久去重只保留给既无 `server_id` 又无业务主键的表，保住重放幂等，其余放行。
+4. **补索引**：为 `username` / `id` 建索引，避免每行更新退化成全表扫描。
+
+## 明确不接受的部分
+
+- **已删除的会话行会留在服务端**：客户端整表重读读不到已消失的行，服务端无从得知。改动需要"整表替换"语义（删除不在本批的行），在分批读取 + 网络中断下存在误删风险，收益与归档产品语义（保留历史）冲突，不做。
+- **消息表的 UPDATE 仍不同步**：微信不支持编辑消息，唯一相关的是撤回（DELETE），已由归档触发器覆盖。
+- **rowid 重用**：删除最大行后再插入会复用 rowid 而被水位跳过。归档表只增不删（rowid 单调）已覆盖撤回场景，普通消息行微信不删，风险接受。
+
+## 附带修复：checkpoint 定时落盘
+
+`SyncCheckpointStore` 的注释写着"累积 100 次或 10s 定时"，实现只有计数一条路径。历史 backlog 每 20 个文件停 200ms，几十分钟也攒不满 100 条，进程被杀就丢掉整段进度、下次全量重扫重传。补 10s 定时刷盘 + `Dispose` 时刷一次。
+
+## 未排期
+
+- **分片上传断点续传**（tus 的 `HEAD` offset 语义）：客户端每次都从 `index=0` 重传全部分片，uploadId 稳定但从不查询服务端已有进度。需要服务端新增端点 + 协议扩展，单独排期。

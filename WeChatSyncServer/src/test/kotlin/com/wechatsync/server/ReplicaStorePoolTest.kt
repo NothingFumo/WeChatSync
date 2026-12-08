@@ -61,6 +61,28 @@ class ReplicaStorePoolTest {
         assertEquals(null, store.messageDbForTable(wxid, "Msg_missing"))
     }
 
+    @Test
+    fun `表名缓存随 schema_version 失效`() {
+        val layout = StorageLayout(Files.createTempDirectory("wcs-schema-cache"))
+        val dbRelative = "db_storage/message/message_7.db"
+        val path = layout.resolveDbTarget(wxid, dbRelative)!!
+        ReplicaDatabase.open(path, key).applyBatch(
+            listOf("CREATE TABLE Msg_first(local_id INTEGER PRIMARY KEY)"),
+            emptyList(),
+        )
+
+        val store = ReplicaStore(layout) { key }
+        // 先查一个不存在的表：缓存里现在只有 Msg_first
+        assertEquals(null, store.messageDbForTable(wxid, "Msg_later"))
+
+        // 之后建表：schema_version 变化，缓存必须失效
+        ReplicaDatabase.open(path, key).applyBatch(
+            listOf("CREATE TABLE Msg_later(local_id INTEGER PRIMARY KEY)"),
+            emptyList(),
+        )
+        assertEquals(path, store.messageDbForTable(wxid, "Msg_later"))
+    }
+
     private fun count(rows: List<Map<String, Any?>>): Long =
         (rows.firstOrNull()?.get("c") as? Number)?.toLong() ?: -1L
 }

@@ -31,9 +31,17 @@ class ReplicaStore(
     private val log = LoggerFactory.getLogger("ReplicaStore")
 
     /** 池化只读连接：`lastUsedMs` 仅用于观测，不做主动淘汰（库数=账号数×11，量级可控）。 */
-    private class Pooled(val db: SqlcipherDb) {
+    internal class Pooled(val db: SqlcipherDb) {
         val lock = ReentrantLock()
         @Volatile var lastUsedMs: Long = System.currentTimeMillis()
+
+        /**
+         * 表名缓存：`hasTable` 原本每次扫 `sqlite_master`（实测 10–20ms），
+         * 一次搜索要跨 4 个分片 × 2 张表 + 每个消息库探测，累计到百毫秒级。
+         * 用 `PRAGMA schema_version` 判断失效——建表/删表才会变。
+         */
+        var schemaVersion: Long = -1
+        var tables: Set<String> = emptySet()
     }
 
     private val pool = ConcurrentHashMap<String, Pooled>()
@@ -60,7 +68,7 @@ class ReplicaStore(
             }.getOrNull()?.also { pool[poolKey] = it }
         } ?: return null
         pooled.lastUsedMs = System.currentTimeMillis()
-        return ReplicaHandle(pooled.db, pooled.lock)
+        return ReplicaHandle(pooled.db, pooled.lock, pooled = true, schemaCache = pooled)
     }
 
     /** 返回实际写入行数；路径非法或缺少 dbKey 返回 null。 */
@@ -115,6 +123,7 @@ class ReplicaHandle internal constructor(
     private val db: SqlcipherDb,
     private val lock: ReentrantLock?,
     private val pooled: Boolean = true,
+    private val schemaCache: ReplicaStore.Pooled? = null,
 ) : Closeable {
     fun query(sql: String, params: List<Any?> = emptyList()): List<Map<String, Any?>> =
         withLock { db.query(sql, params) }
@@ -122,9 +131,27 @@ class ReplicaHandle internal constructor(
     fun queryOne(sql: String, params: List<Any?> = emptyList()): Map<String, Any?>? =
         withLock { db.queryOne(sql, params) }
 
-    fun hasTable(table: String): Boolean = runCatching {
-        queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
-    }.getOrDefault(false)
+    /** 表是否存在：池化句柄按 `schema_version` 缓存整库表名，避免每次扫 `sqlite_master`。 */
+    fun hasTable(table: String): Boolean {
+        val cache = schemaCache
+            ?: return runCatching {
+                queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
+            }.getOrDefault(false)
+        return withLock {
+            val version = runCatching {
+                (cache.db.queryOne("PRAGMA schema_version")?.values?.firstOrNull() as? Number)?.toLong()
+            }.getOrNull() ?: return@withLock false
+            if (version != cache.schemaVersion) {
+                cache.tables = runCatching {
+                    cache.db.query("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+                        .mapNotNull { it["name"] as? String }
+                        .toSet()
+                }.getOrDefault(emptySet())
+                cache.schemaVersion = version
+            }
+            table in cache.tables
+        }
+    }
 
     private inline fun <T> withLock(block: () -> T): T =
         if (lock != null) lock.withLock { block() } else block()

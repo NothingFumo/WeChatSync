@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -97,6 +98,9 @@ namespace WeChatSync.KeyChain
                             {
                                 _byWxid[result.WxId] = result;
                             }
+                            // 媒体密钥：离线派生通道优先（可用真实 .dat 自验证），
+                            // 内存提取的 imageXorKey/imageAesKey 依赖 cfg 槽位偏移，改版易算错
+                            EnrichMediaKeys(result);
                             SaveToDisk(result);
                             var handler = KeyRefreshed;
                             if (handler != null)
@@ -129,6 +133,50 @@ namespace WeChatSync.KeyChain
                     break;
                 }
             }
+        }
+
+        /// <summary>
+        /// 用离线派生通道补齐/校正媒体密钥（imageXorKey / imageAesKey）。
+        /// 派生值能用账号目录里的真实 `.dat` 密文验证，比内存槽位偏移更稳；
+        /// 无派生结果（无 kvcomm 文件/无样本）时保留内存提取值。
+        /// </summary>
+        private void EnrichMediaKeys(WeChatKeyResult result)
+        {
+            if (result == null || string.IsNullOrWhiteSpace(result.WxId)) return;
+            try
+            {
+                var dataPath = ResolveAccountDataPath(result);
+                var derived = OfflineMediaKeyDeriver.TryDerive(result.WxId, dataPath);
+                if (derived == null) return;
+                // 未验证的派生只在内存值缺失时兜底；已验证的一律采用
+                var hasMemoryValue = !string.IsNullOrWhiteSpace(result.ImageAesKey) &&
+                                     !string.IsNullOrWhiteSpace(result.ImageXorKey);
+                if (!derived.Verified && hasMemoryValue) return;
+                result.ImageXorKey = "0x" + derived.XorKey.ToString("x", CultureInfo.InvariantCulture);
+                result.ImageAesKey = derived.AesKeyHex;
+            }
+            catch
+            {
+                // 派生失败不影响主流程：内存提取值仍可用
+            }
+        }
+
+        private string ResolveAccountDataPath(WeChatKeyResult result)
+        {
+            if (!string.IsNullOrWhiteSpace(result.DataPath) && Directory.Exists(result.DataPath))
+            {
+                return result.DataPath;
+            }
+            var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
+            if (root == null) return null;
+            foreach (var account in AccountDiscovery.DiscoverAccounts(root))
+            {
+                if (string.Equals(account.Wxid, result.WxId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return account.DirectoryPath;
+                }
+            }
+            return null;
         }
 
         private bool HasAllKeys()
@@ -252,6 +300,8 @@ namespace WeChatSync.KeyChain
                             DataPath = ReadJsonString(json, "dataPath"),
                             ExtractedAtUtc = ParseUtc(ReadJsonString(json, "extractedAtUtc"))
                         };
+                        // 老缓存可能缺媒体密钥（或内存槽位算错）：加载时用离线通道补齐
+                        EnrichMediaKeys(cached);
                         lock (_syncRoot)
                         {
                             _byWxid[wxid] = cached;

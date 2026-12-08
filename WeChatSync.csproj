@@ -66,6 +66,7 @@
     <Compile Include="FileSyncPlanner.cs" />
     <Compile Include="KeyChain\KeyStore.cs" />
     <Compile Include="KeyChain\KeySyncService.cs" />
+    <Compile Include="KeyChain\OfflineMediaKeyDeriver.cs" />
     <Compile Include="KeyChain\WeChatKeyExtractor.cs" />
     <Compile Include="Models.cs" />
     <Compile Include="Program.cs" />

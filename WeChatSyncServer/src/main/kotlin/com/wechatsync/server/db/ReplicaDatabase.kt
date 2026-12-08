@@ -55,7 +55,11 @@ class ReplicaDatabase private constructor(
                     val seen = querySyncedKeys(db, rows.map { metaKey(it.tableName, it.rowId) })
                     for (row in rows) {
                         val key = metaKey(row.tableName, row.rowId)
-                        if (!seen.add(key)) continue
+                        // `_sync_meta` 按 (表,rowid) 永久去重：只对既无 server_id 又无业务主键的行
+                        // 有效。有主键的表必须放行，否则重读同一行永远被当成"已同步"，
+                        // 微信侧的原地 UPDATE（备注/delete_flag/未读数）一条也传不过来。
+                        val dedupeByRowId = row.values["server_id"] == null && businessKeyOf(row.values) == null
+                        if (dedupeByRowId && !seen.add(key)) continue
                         if (row.tableName.startsWith(ARCHIVE_PREFIX)) {
                             handleArchiveRow(db, row)
                         } else if (row.tableName == SNS_ARCHIVE_TABLE) {
@@ -99,7 +103,7 @@ class ReplicaDatabase private constructor(
                     )
                 }.onFailure { e -> log.warn("sort_seq 索引建立失败 {}: {}", table, e.message) }
             }
-            for (column in listOf("server_id", "local_id")) {
+            for (column in listOf("server_id", "local_id", "username", "id")) {
                 if (column !in cols) continue
                 runCatching {
                     db.exec(
@@ -130,7 +134,10 @@ class ReplicaDatabase private constructor(
     /**
      * 统一写路径:
      * 1. `server_id` 已存在 → 更新该行(客户端删库重建后 local_id 会重号);
-     * 2. 不存在 → 插入;客户端 local_id 已被别的 server_id 占用时改用 MAX+1。
+     * 2. 无 `server_id` 的表(contact/session/biz_info 等)按业务主键(`id` → `username`)更新,
+     *    否则微信侧的备注改名、`delete_flag`、未读数这类 **原地 UPDATE 永远到不了服务器**
+     *    ——rowid 水位只读新增行,读不到 UPDATE;
+     * 3. 都不命中 → 插入;客户端 local_id 已被别的 server_id 占用时改用 MAX+1。
      */
     private fun writeRow(db: SqlcipherDb, row: SyncedRow) {
         val values = row.values
@@ -155,6 +162,24 @@ class ReplicaDatabase private constructor(
                 val sets = updateCols.joinToString(",") { "${quote(it)} = ?" }
                 db.execute("UPDATE $table SET $sets WHERE rowid = ?", updateCols.map { values[it] } + rid)
                 return
+            }
+        } else {
+            val business = businessKeyOf(values)
+            if (business != null) {
+                val existing = runCatching {
+                    db.queryOne(
+                        "SELECT rowid AS rid FROM $table WHERE ${quote(business.first)} = ? LIMIT 1",
+                        listOf(business.second),
+                    )
+                }.getOrNull()
+                if (existing != null) {
+                    val rid = (existing["rid"] as? Number)?.toLong() ?: return
+                    val updateCols = values.keys.filter { it != business.first }
+                    if (updateCols.isEmpty()) return
+                    val sets = updateCols.joinToString(",") { "${quote(it)} = ?" }
+                    db.execute("UPDATE $table SET $sets WHERE rowid = ?", updateCols.map { values[it] } + rid)
+                    return
+                }
             }
         }
 
@@ -282,6 +307,18 @@ class ReplicaDatabase private constructor(
 
     private fun quote(identifier: String): String =
         "\"" + identifier.replace("\"", "\"\"") + "\""
+
+    /**
+     * 无 `server_id` 的表用业务主键幂等：优先自增主键 `id`，其次 `username`
+     * （contact / biz_info / SessionTable 都有其一）。
+     */
+    private fun businessKeyOf(values: Map<String, Any?>): Pair<String, Any?>? {
+        val id = values["id"]
+        if (id is Number) return "id" to id
+        val username = values["username"]
+        if (username is String && username.isNotEmpty()) return "username" to username
+        return null
+    }
 
     private fun isAlreadyExists(e: Throwable): Boolean =
         e.message?.contains("already exists", ignoreCase = true) == true ||

@@ -20,7 +20,7 @@ namespace WeChatSync
         private KeySyncService _keySync;
         private DatabaseRowCursorStore _rowCursorStore;
         private DatabaseSyncService _databaseSync;
-        private TriggerDeployer _antiRevoke;
+        private TriggerDeployer _triggerDeployer;
         private readonly SyncGate _gate = new SyncGate();
         private readonly System.Threading.CancellationTokenSource _lifetime =
             new System.Threading.CancellationTokenSource();
@@ -76,14 +76,14 @@ namespace WeChatSync
             _mirror.DatabaseFileChanged += _databaseSync.OnDatabaseFileChanged;
             _databaseSync.Start();
 
-            _antiRevoke = new TriggerDeployer(_config, _keyStore);
-            _antiRevoke.Start();
+            _triggerDeployer = new TriggerDeployer(_config, _keyStore);
+            _triggerDeployer.Start();
             // 数据库文件变更（可能新增消息表）→ 立即补装防撤回触发器，缩小保护窗口
             _mirror.DatabaseFileChanged += (accountId, relativePath, sourcePath) =>
             {
                 if (relativePath != null && relativePath.IndexOf("/message/", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
-                    _antiRevoke.RequestDeploy();
+                    _triggerDeployer.RequestDeploy();
                 }
             };
 
@@ -111,10 +111,10 @@ namespace WeChatSync
                 _databaseSync.Dispose();
                 _databaseSync = null;
             }
-            if (_antiRevoke != null)
+            if (_triggerDeployer != null)
             {
-                _antiRevoke.Dispose();
-                _antiRevoke = null;
+                _triggerDeployer.Dispose();
+                _triggerDeployer = null;
             }
             if (_keySync != null)
             {

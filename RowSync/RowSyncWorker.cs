@@ -1,0 +1,275 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using WeChatSync.KeyChain;
+using static WeChatSync.RowSync.WeChatLibrary;
+
+namespace WeChatSync.RowSync
+{
+    /// <summary>
+    /// 行级同步的队列与 worker：按主库路径去重入队 → 增量读取（batch 1000）→
+    /// 上传 → 仅 2xx 后推进游标；hasMoreRows 时续读到追上，失败按注入时钟重试。
+    /// </summary>
+    internal sealed class RowSyncWorker : IDisposable
+    {
+        private readonly SyncConfig _config;
+        private readonly IDatabaseSyncClient _client;
+        private readonly KeyStore _keyStore;
+        private readonly DatabaseRowCursorStore _cursorStore;
+        private readonly SyncGate _gate;
+        private readonly Func<string, string> _keyProvider;
+        private readonly ISyncClock _clock;
+        private readonly CancellationToken _token;
+        private readonly BlockingCollection<DatabaseSyncItem> _pending = new BlockingCollection<DatabaseSyncItem>();
+        private readonly BlockingCollection<DatabaseSyncItem> _todayPending = new BlockingCollection<DatabaseSyncItem>();
+        private readonly object _syncRoot = new object();
+        private readonly HashSet<string> _known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private Task _worker;
+        private SqlcipherConnection _rowConnection;
+        private string _rowConnectionAccount;
+
+        public RowSyncWorker(
+            SyncConfig config,
+            IDatabaseSyncClient client,
+            KeyStore keyStore,
+            DatabaseRowCursorStore cursorStore,
+            SyncGate gate,
+            Func<string, string> keyProvider,
+            ISyncClock clock,
+            CancellationToken token)
+        {
+            _config = config;
+            _client = client;
+            _keyStore = keyStore;
+            _cursorStore = cursorStore;
+            _gate = gate;
+            _keyProvider = keyProvider;
+            _clock = clock;
+            _token = token;
+        }
+
+        public int PendingCount => _pending.Count + _todayPending.Count;
+
+        public void Start()
+        {
+            _worker = Task.Run(() => WorkerLoop());
+        }
+
+        public void Enqueue(DatabaseSyncItem item, bool today)
+        {
+            var key = ItemKey(item);
+            lock (_syncRoot)
+            {
+                if (_known.Add(key))
+                {
+                    if (today)
+                    {
+                        _todayPending.Add(item);
+                    }
+                    else
+                    {
+                        _pending.Add(item);
+                    }
+                }
+            }
+        }
+
+        private static string ItemKey(DatabaseSyncItem item)
+        {
+            var prefix = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase) ? "today|" : "";
+            return prefix + item.AccountId + "|" + item.DatabaseRelativePath;
+        }
+
+        private async Task WorkerLoop()
+        {
+            var token = _token;
+            var reader = new SqlcipherRowReader(_keyProvider);
+            var queues = new[] { _todayPending, _pending };
+            while (!token.IsCancellationRequested)
+            {
+                DatabaseSyncItem item;
+                try
+                {
+                    var queueIndex = BlockingCollection<DatabaseSyncItem>.TryTakeFromAny(queues, out item, Timeout.Infinite, token);
+                    if (queueIndex < 0)
+                    {
+                        continue;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                _gate.Wait(token);
+                try
+                {
+                    await ProcessItem(reader, item, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception)
+                {
+                    await DelayRetry(token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    lock (_syncRoot)
+                    {
+                        _known.Remove(ItemKey(item));
+                    }
+                }
+            }
+        }
+
+        private async Task ProcessItem(SqlcipherRowReader reader, DatabaseSyncItem item, CancellationToken token)
+        {
+            var today = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase);
+            var fast = today || string.Equals(item.Mode, "reconcile", StringComparison.OrdinalIgnoreCase);
+            var batchSize = fast ? _config.DatabaseRowBatchSize : _config.DatabaseBacklogBatchSize;
+            while (!token.IsCancellationRequested)
+            {
+                var connection = GetOrOpenRowConnection(item);
+                if (connection == null)
+                {
+                    item.RowReadStatus = "failed";
+                    item.RowReadError = "数据库连接不可用";
+                    return;
+                }
+
+                DatabaseRowReadResult result;
+                try
+                {
+                    result = await reader.ReadRowsAsync(item, _cursorStore, batchSize, connection, token).ConfigureAwait(false);
+                }
+                catch (SqlcipherException)
+                {
+                    DropRowConnection();
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
+                if (!result.Success)
+                {
+                    item.RowReadStatus = "failed";
+                    item.RowReadError = result.Error;
+                    if (result.Error != null && result.Error.Contains("密钥不可用"))
+                    {
+                        item.RowReadStatus = "not_configured";
+                        return;
+                    }
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                item.Rows = result.Rows;
+                item.Watermarks = result.Watermarks;
+                item.SchemaSqls = result.SchemaSqls;
+                item.HasMoreRows = result.HasMoreRows;
+                item.RowReadStatus = "ok";
+                item.RowReadError = string.Empty;
+
+                var uploaded = await _client.UploadDatabaseChangesAsync(item, token).ConfigureAwait(false);
+                if (!uploaded)
+                {
+                    await DelayRetry(token).ConfigureAwait(false);
+                    continue;
+                }
+
+                foreach (var watermark in result.Watermarks)
+                {
+                    _cursorStore.Advance(watermark.AccountId, watermark.DatabaseRelativePath, watermark.TableName, watermark.RowId);
+                }
+
+                if (!result.HasMoreRows)
+                {
+                    return;
+                }
+                await _clock.DelayAsync(fast ? _config.DatabaseTodayDelay : _config.DatabaseBacklogDelay, token).ConfigureAwait(false);
+            }
+        }
+
+        private void DropRowConnection()
+        {
+            if (_rowConnection != null)
+            {
+                _rowConnection.Dispose();
+                _rowConnection = null;
+                _rowConnectionAccount = null;
+            }
+        }
+
+        private SqlcipherConnection GetOrOpenRowConnection(DatabaseSyncItem item)
+        {
+            if (_rowConnection != null
+                && string.Equals(_rowConnectionAccount, item.AccountId, StringComparison.OrdinalIgnoreCase))
+            {
+                return _rowConnection;
+            }
+            try
+            {
+                DropRowConnection();
+                var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
+                if (string.IsNullOrWhiteSpace(sessionDbPath))
+                {
+                    return null;
+                }
+                var key = _keyProvider(item.AccountId);
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    return null;
+                }
+                _rowConnection = SqlcipherConnection.Open(sessionDbPath, key);
+                _rowConnectionAccount = item.AccountId;
+                return _rowConnection;
+            }
+            catch (SqlcipherException)
+            {
+                _rowConnection = null;
+                _keyStore.InvalidateKey(item.AccountId);
+                return null;
+            }
+            catch (Exception)
+            {
+                _rowConnection = null;
+                return null;
+            }
+        }
+
+        private async Task DelayRetry(CancellationToken token)
+        {
+            try
+            {
+                await _clock.DelayAsync(_config.RetryDelay, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_rowConnection != null)
+            {
+                _rowConnection.Dispose();
+                _rowConnection = null;
+            }
+            try
+            {
+                if (_worker != null)
+                {
+                    _worker.Wait(TimeSpan.FromSeconds(3));
+                }
+            }
+            catch
+            {
+            }
+            _pending.Dispose();
+            _todayPending.Dispose();
+        }
+    }
+}

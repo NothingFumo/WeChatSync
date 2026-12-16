@@ -79,6 +79,9 @@
     <Compile Include="RowSync\DatabaseSyncService.cs" />
     <Compile Include="RowSync\SqlcipherInterop.cs" />
     <Compile Include="RowSync\TriggerDeployer.cs" />
+    <Compile Include="RowSync\WeChatLibrary.cs" />
+    <Compile Include="RowSync\SyncScheduler.cs" />
+    <Compile Include="RowSync\RowSyncWorker.cs" />
     <Compile Include="SyncCheckpointStore.cs" />
     <Compile Include="SyncGate.cs" />
     <Compile Include="SyncConfig.cs" />

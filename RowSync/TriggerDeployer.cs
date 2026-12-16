@@ -5,16 +5,15 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using WeChatSync.KeyChain;
+using static WeChatSync.RowSync.WeChatLibrary;
 
 namespace WeChatSync.RowSync
 {
     /// <summary>
-    /// 服务端防撤回部署（微信同源 SQLCipher 裸 SQL 实现）：
-    /// 为消息库每张消息表安装"快照不中止"触发器——撤回删除发生时先把
-    /// 原始行完整复制到归档表（_wcs_anti_revoke_archive_&lt;表&gt;），DELETE 照常
-    /// 执行（归档行由触发器记录）；归档行与撤回标记行（local_type 10000/10002）
-    /// 经行级同步推送到服务器永久保留。
-    /// 触发器常驻微信库，部署幂等（IF NOT EXISTS + check 计数）。
+    /// 微信库内触发器部署（微信同源 SQLCipher 裸 SQL 实现）：
+    /// 在账号目录内安装四类常驻触发器——消息表防撤回归档、朋友圈 SnsTimeLine 删除归档、
+    /// 会话/联系人删除墓碑，以及卸载入口。触发器不阻止微信自身删除（归档行由触发器记录）；
+    /// 部署幂等（IF NOT EXISTS + check 计数）。
     /// </summary>
     public sealed class TriggerDeployer : IDisposable
     {
@@ -39,7 +38,7 @@ namespace WeChatSync.RowSync
 
         public void Start()
         {
-            _deployLoop = new Thread(DeployLoop) { IsBackground = true, Name = "AntiRevokeDeploy" };
+            _deployLoop = new Thread(DeployLoop) { IsBackground = true, Name = "TriggerDeploy" };
             _deployLoop.Start();
 
         }
@@ -79,7 +78,7 @@ namespace WeChatSync.RowSync
         }
 
         /// <summary>单轮部署：每个已获取密钥的账号全库安装归档触发器。</summary>
-        public DeploySummary DeployOnce()
+        private DeploySummary DeployOnce()
         {
             var summary = new DeploySummary();
             var keys = _keyStore.Snapshot();
@@ -426,52 +425,6 @@ namespace WeChatSync.RowSync
 
         }
 
-        private static string FindAccountDirectory(string root, string wxid)
-        {
-            if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
-            {
-                return null;
-            }
-            foreach (var account in AccountDiscovery.DiscoverAccounts(root))
-            {
-                if (string.Equals(account.Wxid, wxid, StringComparison.OrdinalIgnoreCase))
-                {
-                    return account.DirectoryPath;
-                }
-            }
-            return null;
-        }
-
-        private static string FindSessionDb(string dbStoragePath)
-        {
-            if (string.IsNullOrWhiteSpace(dbStoragePath) || !Directory.Exists(dbStoragePath))
-            {
-                return null;
-            }
-            return FindSessionDb(dbStoragePath, 0);
-        }
-
-        private static string FindSessionDb(string directory, int depth)
-        {
-            if (depth > 5) return null;
-            try
-            {
-                foreach (var file in Directory.GetFiles(directory, "session.db", SearchOption.TopDirectoryOnly))
-                {
-                    return file;
-                }
-                foreach (var childDirectory in Directory.GetDirectories(directory))
-                {
-                    var found = FindSessionDb(childDirectory, depth + 1);
-                    if (!string.IsNullOrWhiteSpace(found)) return found;
-                }
-            }
-            catch
-            {
-            }
-            return null;
-        }
-
         /// <summary>源表列名清单（pragma_table_info）。</summary>
         private static List<string> GetColumnNames(IntPtr db, string table)
         {
@@ -531,11 +484,6 @@ namespace WeChatSync.RowSync
             return value == null ? string.Empty : Convert.ToString(value, CultureInfo.InvariantCulture);
         }
 
-        private static string QuoteIdentifier(string identifier)
-        {
-            return "\"" + (identifier ?? string.Empty).Replace("\"", "\"\"") + "\"";
-        }
-
         public void Dispose()
         {
             _cancellation.Cancel();
@@ -543,7 +491,7 @@ namespace WeChatSync.RowSync
         }
 
         /// <summary>单账号部署统计。</summary>
-        public sealed class AccountDeployResult
+        private sealed class AccountDeployResult
         {
             public string WxId { get; set; }
             public int Tables { get; set; }
@@ -553,7 +501,7 @@ namespace WeChatSync.RowSync
         }
 
         /// <summary>一轮部署汇总。</summary>
-        public sealed class DeploySummary
+        private sealed class DeploySummary
         {
             public List<AccountDeployResult> Accounts { get; private set; }
 

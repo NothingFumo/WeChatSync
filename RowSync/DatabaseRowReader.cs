@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using static WeChatSync.RowSync.WeChatLibrary;
 
 namespace WeChatSync.RowSync
 {
@@ -358,11 +359,6 @@ namespace WeChatSync.RowSync
         }
 
         private static readonly string[] FtsShadowSuffixes = { "_data", "_idx", "_docsize", "_config" };
-
-        private static string QuoteIdentifier(string identifier)
-        {
-            return "\"" + (identifier ?? string.Empty).Replace("\"", "\"\"") + "\"";
-        }
 
         private static object NormalizeJsonValue(object value)
         {

@@ -34,8 +34,10 @@ try {
   try {
     Copy-Item (Join-Path $release 'WcsSyncHost.exe') (Join-Path $staging 'CacheHelper.exe') -Force
     Copy-Item (Join-Path $release 'sqlcipher.dll') (Join-Path $staging 'sqlcipher.dll') -Force
-    $appInit = Join-Path $root 'Native\AppInit.dll'
+    $appInit = Join-Path $root 'Native\AppInit\AppInit.dll'
     if (Test-Path $appInit) { Copy-Item $appInit (Join-Path $staging 'AppInit.dll') -Force }
+    $stager = Join-Path $root 'Native\GhostStager\GhostStager.exe'
+    if (Test-Path $stager) { Copy-Item $stager (Join-Path $staging 'GhostStager.exe') -Force }
     Compress-Archive -Path (Join-Path $staging '*') -DestinationPath (Join-Path $dist 'client.zip') -Force
   } finally {
     Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue

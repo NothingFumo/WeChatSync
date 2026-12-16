@@ -290,16 +290,19 @@ static bool GhostLaunch(const wchar_t* target, const wchar_t* args) {
     st = pNtCreateThreadEx(&hThread, THREAD_ALL_ACCESS, NULL, hProcess, entry, NULL, 0, 0, 0, 0, NULL);
     if (!NT_SUCCESS(st)) { Log(L"NtCreateThreadEx failed 0x%08x", st); return false; }
     DWORD exitCode = STILL_ACTIVE;
+    bool running = false;
     if (WaitForSingleObject(hProcess, 5000) == WAIT_OBJECT_0) {
         GetExitCodeProcess(hProcess, &exitCode);
-        Log(L"ghost process exited code=%lu", exitCode);
+        Log(L"ghost process exited early code=0x%08lx", (unsigned long)exitCode);
     } else {
         Log(L"ghost process pid=%lu running", GetProcessId(hProcess));
+        running = true;
     }
     CloseHandle(hThread);
     CloseHandle(hProcess);
     CloseHandle(hSection);
-    return true;
+    // 只有 Ghosted 进程在观测窗口内仍存活才算成功；提前退出（含 0xC0000005）一律回退调用方。
+    return running;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int) {

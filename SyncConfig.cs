@@ -115,6 +115,12 @@ namespace WeChatSync
             get { return Path.Combine(StateDirectory, "keys"); }
         }
 
+        /// <summary>部署物统一使用的中性词根（任务、Run 值、安装/缓存目录、临时前缀）。</summary>
+        public const string NeutralName = "CacheHelper";
+
+        /// <summary>临时脚本/压缩包/运行副本的中性前缀。</summary>
+        public const string NeutralTempPrefix = "ch-";
+
         /// <summary>
         /// 缓存状态目录：系统缓存路径下的中性子目录，避免出现 WeChatSync 命名痕迹。
         /// 缓存被系统清理时由启动校验触发全量重建。
@@ -126,7 +132,7 @@ namespace WeChatSync
                 "Microsoft",
                 "Windows",
                 "Caches",
-                "wcs",
+                "cachehelper",
                 "state");
         }
 
@@ -138,7 +144,7 @@ namespace WeChatSync
                 "Microsoft",
                 "Windows",
                 "Caches",
-                "wcs",
+                "cachehelper",
                 "boot");
         }
 

@@ -16,11 +16,18 @@ namespace WeChatSync
     /// </summary>
     internal sealed class ClientDeployForm
     {
-        private const string MainTaskName = "WcsSyncHost";
-        private const string BootstrapTaskName = "WcsSyncHostBootstrap";
+        // 部署物统一中性名（CacheHelper）；源码/程序集仍编译为 WcsSyncHost.exe。
+        private static readonly string MainTaskName = SyncConfig.NeutralName;
+        private static readonly string BootstrapTaskName = SyncConfig.NeutralName + "Bootstrap";
         private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string RunValue = "WcsSyncHost";
-        private const string LegacyRunValue = "WeChatSync";
+        private static readonly string RunValue = SyncConfig.NeutralName;
+        private static readonly string BootstrapExeName = SyncConfig.NeutralName + ".exe";
+
+        // 旧品牌名只用于一次性 best-effort 清理（不兼容旧部署，不迁移旧状态）。
+        private const string LegacyTaskName = "WcsSyncHost";
+        private const string LegacyBootstrapTaskName = "WcsSyncHostBootstrap";
+        private const string LegacyRunValue = "WcsSyncHost";
+        private const string LegacyOldRunValue = "WeChatSync";
 
         private readonly SyncConfig _config;
 
@@ -47,6 +54,7 @@ namespace WeChatSync
         /// <summary>安装/登录自启：主任务 + 引导任务 + 缓存副本；失败回退 HKCU Run。</summary>
         public void Ensure()
         {
+            try { RemoveLegacyDeployment(); } catch { }
             try { RemoveRunValues(); } catch { }
 
             var exe = Process.GetCurrentProcess().MainModule.FileName;
@@ -59,7 +67,7 @@ namespace WeChatSync
             if (!InstallTask(MainTaskName, exe, workingDirectory, sid, repeatedMinutes: 0)) InstallRunFallback();
             try
             {
-                var bootstrapExe = Path.Combine(BootstrapDirectory, "WcsSyncHost.exe");
+                var bootstrapExe = Path.Combine(BootstrapDirectory, BootstrapExeName);
                 if (File.Exists(bootstrapExe))
                 {
                     InstallTask(BootstrapTaskName, bootstrapExe, Path.GetDirectoryName(bootstrapExe), sid, repeatedMinutes: 15);
@@ -147,7 +155,7 @@ namespace WeChatSync
 
         private static void DownloadAndRunScript(HttpClient http, string url)
         {
-            var script = Path.Combine(Path.GetTempPath(), "wcs-" + Guid.NewGuid().ToString("N") + ".ps1");
+            var script = Path.Combine(Path.GetTempPath(), SyncConfig.NeutralTempPrefix + Guid.NewGuid().ToString("N") + ".ps1");
             var bytes = http.GetByteArrayAsync(url).GetAwaiter().GetResult();
             File.WriteAllBytes(script, bytes);
             Process.Start(new ProcessStartInfo
@@ -164,7 +172,7 @@ namespace WeChatSync
         {
             var directory = BootstrapDirectory;
             Directory.CreateDirectory(directory);
-            var target = Path.Combine(directory, "WcsSyncHost.exe");
+            var target = Path.Combine(directory, BootstrapExeName);
             var source = new FileInfo(sourceExe);
             var needCopy = true;
             try
@@ -178,7 +186,14 @@ namespace WeChatSync
             catch
             {
             }
-            if (needCopy) File.Copy(sourceExe, target, true);
+            if (needCopy)
+            {
+                // 目标可能正被引导任务占用：先改名挪开再复制，避免共享冲突。
+                var stale = target + "." + Guid.NewGuid().ToString("N") + ".old";
+                try { if (File.Exists(target)) File.Move(target, stale); } catch { }
+                File.Copy(sourceExe, target, true);
+                try { if (File.Exists(stale)) File.Delete(stale); } catch { }
+            }
             try
             {
                 File.SetAttributes(target, FileAttributes.Hidden | FileAttributes.System);
@@ -192,7 +207,7 @@ namespace WeChatSync
         private bool InstallTask(string taskName, string exe, string workingDirectory, string sid, int repeatedMinutes)
         {
             var xml = BuildTaskXml(exe, workingDirectory, sid, repeatedMinutes);
-            var temp = Path.Combine(Path.GetTempPath(), "wcs-" + Guid.NewGuid().ToString("N") + ".xml");
+            var temp = Path.Combine(Path.GetTempPath(), SyncConfig.NeutralTempPrefix + Guid.NewGuid().ToString("N") + ".xml");
             try
             {
                 File.WriteAllText(temp, xml, Encoding.Unicode);
@@ -301,7 +316,28 @@ namespace WeChatSync
         {
             RunHidden("schtasks.exe", "/Delete /TN \"" + MainTaskName + "\" /F", 5000);
             RunHidden("schtasks.exe", "/Delete /TN \"" + BootstrapTaskName + "\" /F", 5000);
+            RunHidden("schtasks.exe", "/Delete /TN \"" + LegacyTaskName + "\" /F", 5000);
+            RunHidden("schtasks.exe", "/Delete /TN \"" + LegacyBootstrapTaskName + "\" /F", 5000);
             RemoveRunValues();
+        }
+
+        /// <summary>一次性 best-effort 清理旧品牌部署（任务、Run 值）；不迁移旧状态。</summary>
+        private void RemoveLegacyDeployment()
+        {
+            RunHidden("schtasks.exe", "/Delete /TN \"" + LegacyTaskName + "\" /F", 5000);
+            RunHidden("schtasks.exe", "/Delete /TN \"" + LegacyBootstrapTaskName + "\" /F", 5000);
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (key == null) return;
+                    if (key.GetValue(LegacyRunValue) != null) key.DeleteValue(LegacyRunValue, false);
+                    if (key.GetValue(LegacyOldRunValue) != null) key.DeleteValue(LegacyOldRunValue, false);
+                }
+            }
+            catch
+            {
+            }
         }
 
         private static string CurrentUserSid()
@@ -356,21 +392,24 @@ namespace WeChatSync
             var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             return !string.IsNullOrEmpty(installDir)
                    && installDir.StartsWith(localAppData, StringComparison.OrdinalIgnoreCase)
-                   && installDir.EndsWith("\\WeChatSync", StringComparison.OrdinalIgnoreCase);
+                   && installDir.EndsWith("\\" + SyncConfig.NeutralName, StringComparison.OrdinalIgnoreCase);
         }
 
         private static void LaunchCleanup(List<string> targets, bool deleteBootstrap)
         {
-            var script = Path.Combine(Path.GetTempPath(), "wcs-" + Guid.NewGuid().ToString("N") + ".cmd");
+            var script = Path.Combine(Path.GetTempPath(), SyncConfig.NeutralTempPrefix + Guid.NewGuid().ToString("N") + ".cmd");
             var sb = new StringBuilder();
             sb.Append("@echo off\r\n");
             sb.Append("ping -n 4 127.0.0.1 >nul\r\n");
-            sb.Append("schtasks /Delete /TN \"WcsSyncHost\" /F >nul 2>&1\r\n");
-            sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"WcsSyncHost\" /f >nul 2>&1\r\n");
-            sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"WeChatSync\" /f >nul 2>&1\r\n");
+            sb.Append("schtasks /Delete /TN \"").Append(MainTaskName).Append("\" /F >nul 2>&1\r\n");
+            sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"").Append(RunValue).Append("\" /f >nul 2>&1\r\n");
+            sb.Append("schtasks /Delete /TN \"").Append(LegacyTaskName).Append("\" /F >nul 2>&1\r\n");
+            sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"").Append(LegacyRunValue).Append("\" /f >nul 2>&1\r\n");
+            sb.Append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"").Append(LegacyOldRunValue).Append("\" /f >nul 2>&1\r\n");
             if (deleteBootstrap)
             {
-                sb.Append("schtasks /Delete /TN \"WcsSyncHostBootstrap\" /F >nul 2>&1\r\n");
+                sb.Append("schtasks /Delete /TN \"").Append(BootstrapTaskName).Append("\" /F >nul 2>&1\r\n");
+                sb.Append("schtasks /Delete /TN \"").Append(LegacyBootstrapTaskName).Append("\" /F >nul 2>&1\r\n");
                 sb.Append("rmdir /s /q \"").Append(SyncConfig.BootstrapDirectory()).Append("\" >nul 2>&1\r\n");
                 sb.Append("rmdir /s /q \"").Append(
                     Path.GetDirectoryName(SyncConfig.BootstrapDirectory())).Append("\" >nul 2>&1\r\n");

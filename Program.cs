@@ -8,8 +8,7 @@ namespace WeChatSync
 {
     internal static class Program
     {
-        private const string AppName = "WcsSyncHost";
-        private const string LegacyAppName = "WeChatSync";
+        // 代码内互斥名不对部署物可见，保持不变；部署后进程名由安装脚本改为 CacheHelper.exe。
         private const string MutexName = "WcsSyncHost_SingleInstance";
 
         [STAThread]
@@ -37,10 +36,8 @@ namespace WeChatSync
                 return;
             }
 
-            // 先终止残留实例（升级/崩溃残留），再占互斥——否则互斥被残留实例持有，
-            // 新实例 createdNew=false 直接退出，Kill 永远不执行（冗余逻辑）
-            KillExistingInstances();
-
+            // 单实例只由互斥门禁：不再按旧进程名枚举 Kill。
+            // 部署改名后旧名枚举不到自身；升级/再部署由安装脚本先终止旧 CacheHelper.exe。
             using (var mutex = new Mutex(true, MutexName, out bool createdNew))
             {
                 if (!createdNew)
@@ -70,35 +67,5 @@ namespace WeChatSync
             }
         }
 
-        /// <summary>
-        /// 终止残留实例（升级或崩溃残留），避免两个实例同时写 checkpoint 与上传。
-        /// 同时兼容改名前的 WeChatSync.exe。
-        /// </summary>
-        private static void KillExistingInstances()
-        {
-            var currentId = Process.GetCurrentProcess().Id;
-            foreach (var name in new[] { AppName, LegacyAppName })
-            {
-                foreach (var process in Process.GetProcessesByName(name))
-                {
-                    try
-                    {
-                        if (process.Id != currentId)
-                        {
-                            process.Kill();
-                            process.WaitForExit(5000);
-                        }
-                    }
-                    catch
-                    {
-                        // 进程可能已退出
-                    }
-                    finally
-                    {
-                        process.Dispose();
-                    }
-                }
-            }
-        }
     }
 }

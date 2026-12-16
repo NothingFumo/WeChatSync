@@ -1,17 +1,14 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api } from '@/lib/api'
+import { useWechatClient } from '@/lib/clientContext'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 
-interface StatusResponse {
-  passwordSet: boolean
-  authenticated: boolean
-}
 
 export function LoginPage() {
   const navigate = useNavigate()
+  const client = useWechatClient()
   const [passwordSet, setPasswordSet] = useState<boolean | null>(null)
   const [username, setUsername] = useState('admin')
   const [setupToken, setSetupToken] = useState('')
@@ -21,14 +18,14 @@ export function LoginPage() {
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    api
-      .get<StatusResponse>('/api/web/status')
+    client
+      .status()
       .then((s) => {
         setPasswordSet(s.passwordSet)
         if (s.authenticated) navigate('/accounts', { replace: true })
       })
       .catch(() => setPasswordSet(true))
-  }, [navigate])
+  }, [client, navigate])
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -37,13 +34,13 @@ export function LoginPage() {
     setError('')
     try {
       if (!passwordSet) {
-        await api.post('/api/web/setup', { setupToken: setupToken.trim(), username: username.trim(), password })
+        await client.setup({ setupToken: setupToken.trim(), username: username.trim(), password })
         setPasswordSet(true)
         setPassword('')
         setSetupToken('')
         return
       }
-      await api.post('/api/web/login', { username: username.trim(), password, remember })
+      await client.login({ username: username.trim(), password, remember })
       navigate('/accounts', { replace: true })
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))

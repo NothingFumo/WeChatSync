@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildChatRows, HOLDER_SERVICE, HOLDER_SUBSCRIPTION } from './sessions'
-import type { Session } from './types'
+import type { Session } from './generated/contract'
 
 function session(partial: Partial<Session> & { username: string }): Session {
   return {
@@ -9,7 +9,9 @@ function session(partial: Partial<Session> & { username: string }): Session {
     summary: null,
     lastTimestamp: null,
     sortTimestamp: 0,
+    lastMsgType: null,
     unreadCount: 0,
+    avatarMd5: null,
     ...partial,
   }
 }

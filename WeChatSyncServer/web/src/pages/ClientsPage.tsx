@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ChevronLeft, Copy, Download, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
-import { api } from '@/lib/api'
 import { fmtTime } from '@/lib/format'
+import { useWechatClient } from '@/lib/clientContext'
 import type { ClientInfo } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -24,17 +24,18 @@ function isOnline(client: ClientInfo): boolean {
 
 export function ClientsPage() {
   const navigate = useNavigate()
+  const client = useWechatClient()
   const [clients, setClients] = useState<ClientInfo[]>([])
   const [command, setCommand] = useState('')
   const [error, setError] = useState('')
   const [status, setStatus] = useState('')
 
   const load = useCallback(() => {
-    api
-      .get<ClientInfo[]>('/api/web/clients')
+    client
+      .clients()
       .then(setClients)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-  }, [])
+  }, [client])
 
   useEffect(() => {
     load()
@@ -45,7 +46,7 @@ export function ClientsPage() {
   async function generateInstallCommand() {
     setError('')
     try {
-      const result = await api.post<{ command: string }>('/api/web/deploy/token')
+      const result = await client.deployToken()
       setCommand(result.command)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -54,7 +55,7 @@ export function ClientsPage() {
 
   async function sendCommand(machineId: string, name: string) {
     try {
-      await api.post(`/api/web/clients/${machineId}/command`, { name })
+      await client.sendClientCommand(machineId, name)
       setStatus(`已发送指令：${name}`)
     } catch {
       setStatus('指令发送失败')

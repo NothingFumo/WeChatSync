@@ -1,4 +1,4 @@
-import type { Session } from './types'
+import type { Session } from './generated/contract'
 
 export const HOLDER_SUBSCRIPTION = 'brandsessionholder'
 export const HOLDER_SERVICE = 'brandservicesessionholder'

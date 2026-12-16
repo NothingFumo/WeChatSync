@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Search } from 'lucide-react'
-import { api } from '@/lib/api'
-import type { Contact } from '@/lib/types'
+import { useWechatClient } from '@/lib/clientContext'
+import type { Contact } from '@/lib/generated/contract'
 import { Avatar } from '@/components/Avatar'
 import { Input } from '@/components/ui/input'
 
 export function ContactsView({ wxid }: { wxid: string }) {
+  const client = useWechatClient()
   const [contacts, setContacts] = useState<Contact[]>([])
   const [query, setQuery] = useState('')
   const [error, setError] = useState('')
@@ -13,11 +14,11 @@ export function ContactsView({ wxid }: { wxid: string }) {
   useEffect(() => {
     setContacts([])
     setError('')
-    api
-      .get<Contact[]>(`/api/web/${wxid}/contacts`)
+    client
+      .contacts(wxid)
       .then(setContacts)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-  }, [wxid])
+  }, [client, wxid])
 
   const keyword = query.trim().toLowerCase()
   // 拼音列形如 "zhangsan zs"，输入带空格时按去空格比较，做到 "zhang san" / "zs" 都能命中
@@ -67,7 +68,7 @@ export function ContactsView({ wxid }: { wxid: string }) {
             <Avatar
               name={contact.displayName}
               seed={contact.username}
-              src={api.avatarUrl(wxid, contact.username, contact.avatarMd5)}
+              src={client.avatarUrl(wxid, contact.username, contact.avatarMd5)}
               className="h-9 w-9"
             />
             <div className="min-w-0">

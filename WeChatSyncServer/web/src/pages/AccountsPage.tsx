@@ -1,24 +1,25 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ChevronLeft } from 'lucide-react'
-import { api } from '@/lib/api'
-import type { Account } from '@/lib/types'
+import type { Account } from '@/lib/generated/contract'
+import { useWechatClient } from '@/lib/clientContext'
 import { Avatar } from '@/components/Avatar'
 
 export function AccountsPage() {
   const navigate = useNavigate()
+  const client = useWechatClient()
   const [accounts, setAccounts] = useState<Account[]>([])
   const [error, setError] = useState('')
 
   useEffect(() => {
-    api
-      .get<Account[]>('/api/web/accounts')
+    client
+      .accounts()
       .then(setAccounts)
       .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-  }, [])
+  }, [client])
 
   function logout() {
-    api.post('/api/web/logout').catch(() => undefined)
+    client.logout().catch(() => undefined)
     navigate('/login', { replace: true })
   }
 
@@ -49,7 +50,7 @@ export function AccountsPage() {
             <Avatar
               name={account.nickname || account.wxid}
               seed={account.wxid}
-              src={api.avatarUrl(account.wxid, account.wxid, account.avatarMd5)}
+              src={client.avatarUrl(account.wxid, account.wxid, account.avatarMd5)}
               className="h-12 w-12"
             />
             <div className="min-w-0 flex-1">

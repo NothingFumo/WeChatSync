@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy, Heart, ImageOff, MapPin, Play, Search } from 'lucide-react'
-import { api } from '@/lib/api'
-import { fixMomentUrl, fmtMomentTime } from '@/lib/format'
+import { fmtMomentTime } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { decryptSns, hasImageMagic, hasMp4Magic } from '@/lib/snsDecrypt'
-import type { Moment, MomentAuthor, MomentMedia } from '@/lib/types'
+import { useWechatClient } from '@/lib/clientContext'
+import type { Moment, MomentAuthor, MomentMedia } from '@/lib/generated/contract'
 import { Avatar } from '@/components/Avatar'
 import { Input } from '@/components/ui/input'
 import { Lightbox } from '@/components/Lightbox'
 
 export function MomentsView({ wxid }: { wxid: string }) {
+  const client = useWechatClient()
   const [moments, setMoments] = useState<Moment[]>([])
   const [before, setBefore] = useState<number | null>(null)
   const [authors, setAuthors] = useState<MomentAuthor[]>([])
@@ -26,20 +26,17 @@ export function MomentsView({ wxid }: { wxid: string }) {
     if (loadingRef.current) return
     loadingRef.current = true
     try {
-      const params = new URLSearchParams({ limit: '20' })
-      if (beforeTid) params.set('before', String(beforeTid))
-      if (q.trim()) params.set('q', q.trim())
-      if (author) params.set('author', author)
-      if (kind !== 'all') params.set('kind', kind)
-      if (fromDate) {
-        const ts = Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000)
-        if (Number.isFinite(ts)) params.set('from', String(ts))
-      }
-      if (toDate) {
-        const ts = Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000)
-        if (Number.isFinite(ts)) params.set('to', String(ts))
-      }
-      const page = await api.get<Moment[]>(`/api/web/${wxid}/moments?${params}`)
+      const from = fromDate ? Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000) : undefined
+      const to = toDate ? Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000) : undefined
+      const page = await client.moments(wxid, {
+        before: beforeTid ?? undefined,
+        limit: 20,
+        q,
+        author,
+        kind,
+        from: from != null && Number.isFinite(from) ? from : undefined,
+        to: to != null && Number.isFinite(to) ? to : undefined,
+      })
       if (page.length === 0) {
         setBefore(null)
         return
@@ -54,11 +51,11 @@ export function MomentsView({ wxid }: { wxid: string }) {
   }
 
   useEffect(() => {
-    api
-      .get<MomentAuthor[]>(`/api/web/${wxid}/moments/authors`)
+    client
+      .momentAuthors(wxid)
       .then(setAuthors)
       .catch(() => undefined)
-  }, [wxid])
+  }, [client, wxid])
 
   useEffect(() => {
     setMoments([])
@@ -66,7 +63,7 @@ export function MomentsView({ wxid }: { wxid: string }) {
     setError('')
     void load(null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wxid, q, author, kind, fromDate, toDate])
+  }, [client, wxid, q, author, kind, fromDate, toDate])
 
   return (
     <div
@@ -170,7 +167,7 @@ export function MomentsView({ wxid }: { wxid: string }) {
                 <Avatar
                   name={moment.nickname || moment.userName}
                   seed={moment.userName}
-                  src={api.avatarUrl(wxid, moment.userName, moment.avatarMd5)}
+                  src={client.avatarUrl(wxid, moment.userName, moment.avatarMd5)}
                   className="h-9 w-9"
                 />
               </button>
@@ -266,13 +263,6 @@ function MomentText({ text }: { text: string }) {
   )
 }
 
-/** 图片 URL 需要拼 token（CDN 无 token 直接拒绝），视频 URL 通常已带 token。 */
-function signedMediaUrl(url: string, token?: string | null): string {
-  const fixed = fixMomentUrl(url)
-  if (!token || /[?&]token=/.test(fixed)) return fixed
-  return `${fixed}${fixed.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}&idx=1`
-}
-
 interface MomentMediaItemProps {
   media: MomentMedia
   wxid: string
@@ -281,11 +271,10 @@ interface MomentMediaItemProps {
 }
 
 function MomentMediaItem({ media, wxid, single, onOpen }: MomentMediaItemProps) {
+  const client = useWechatClient()
   const [src, setSrc] = useState<string | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
-  const signed = signedMediaUrl(media.url, media.token)
-  const proxyUrl = api.mediaUrl(`/api/web/${wxid}/sns-media?url=${encodeURIComponent(signed)}`)
 
   useEffect(() => {
     if (media.kind === 'video') return
@@ -293,20 +282,10 @@ function MomentMediaItem({ media, wxid, single, onOpen }: MomentMediaItemProps) 
     let objectUrl: string | null = null
     ;(async () => {
       try {
-        const resp = await fetch(proxyUrl)
-        if (!resp.ok) throw new Error('proxy')
-        const buffer = await resp.arrayBuffer()
-        let bytes: Uint8Array = new Uint8Array(buffer)
-        if (!hasImageMagic(bytes) && media.key) {
-          try {
-            bytes = await decryptSns(buffer, media.key)
-          } catch {
-            bytes = new Uint8Array(buffer)
-          }
-        }
-        const copy = new Uint8Array(bytes.length)
-        copy.set(bytes)
-        objectUrl = URL.createObjectURL(new Blob([copy]))
+        const loaded = await client.loadMomentMedia(wxid, media)
+        const copy = new Uint8Array(loaded.bytes.length)
+        copy.set(loaded.bytes)
+        objectUrl = URL.createObjectURL(new Blob([copy], { type: loaded.mime }))
         if (!cancelled) setSrc(objectUrl)
       } catch {
         if (!cancelled) setFailed(true)
@@ -316,20 +295,14 @@ function MomentMediaItem({ media, wxid, single, onOpen }: MomentMediaItemProps) 
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [proxyUrl, media.key, media.kind])
+  }, [client, wxid, media])
 
   async function playVideo() {
     try {
-      const resp = await fetch(proxyUrl)
-      if (!resp.ok) throw new Error('proxy')
-      const buffer = await resp.arrayBuffer()
-      const all = new Uint8Array(buffer)
-      if (!hasMp4Magic(all) && media.key) {
-        // 微信只加密视频前 128KB
-        const head = await decryptSns(buffer, media.key, 131072)
-        all.set(head, 0)
-      }
-      setVideoUrl(URL.createObjectURL(new Blob([all], { type: 'video/mp4' })))
+      const loaded = await client.loadMomentMedia(wxid, media)
+      const copy = new Uint8Array(loaded.bytes.length)
+      copy.set(loaded.bytes)
+      setVideoUrl(URL.createObjectURL(new Blob([copy], { type: loaded.mime })))
     } catch {
       setFailed(true)
     }

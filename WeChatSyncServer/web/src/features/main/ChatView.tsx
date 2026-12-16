@@ -1,9 +1,9 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronLeft, Copy, Download, ImageOff, MapPin, MessagesSquare, Mic, MoreHorizontal, Play, Search } from 'lucide-react'
 import { toPng } from 'html-to-image'
-import { api } from '@/lib/api'
-import { extractXmlValue } from '@/lib/format'
-import type { Message, MessagePage, RevokeMode, Session } from '@/lib/types'
+import { useWechatClient } from '@/lib/clientContext'
+import type { Message, MessagePage, Session } from '@/lib/generated/contract'
+import type { RevokeMode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { Avatar } from '@/components/Avatar'
 import { RichText } from '@/components/RichText'
@@ -98,8 +98,8 @@ function annotateRows(messages: Message[]): AnnotatedRow[] {
       !showTime &&
       prev.isSend === message.isSend &&
       (prev.sender ?? '') === (message.sender ?? '') &&
-      !message.isRevoke &&
-      !prev.isRevoke
+      message.kind !== 'revoke' &&
+      prev.kind !== 'revoke'
     return { message, showTime, continued }
   })
 }
@@ -109,6 +109,7 @@ function TimeSeparator({ ts }: { ts: number }) {
 }
 
 export function ChatView({ wxid, session, onBack }: ChatViewProps) {
+  const client = useWechatClient()
   const isDesktop = useIsDesktop()
   const variant: ChatVariant = isDesktop ? 'pc' : 'mobile'
   const [messages, setMessages] = useState<Message[]>([])
@@ -132,28 +133,22 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
 
   const fetchPage = useCallback(
     (before?: number | null): Promise<MessagePage> => {
-      const params = new URLSearchParams({ session: sessionUsername ?? '', limit: '50' })
-      if (query) {
-        params.set('q', query)
-        if (kind !== 'all') params.set('kind', kind)
-        if (sender.trim()) params.set('sender', sender.trim())
-        if (fromDate) {
-          const ts = Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000)
-          if (Number.isFinite(ts)) params.set('from', String(ts))
-        }
-        if (toDate) {
-          const ts = Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000)
-          if (Number.isFinite(ts)) params.set('to', String(ts))
-        }
-        if (revokeMode === 'original') params.set('includeRevoked', 'true')
-      } else {
-        params.set('revoke', revokeMode)
-      }
-      if (before) params.set('before', String(before))
-      const path = query ? 'search' : 'messages'
-      return api.get<MessagePage>(`/api/web/${wxid}/${path}?${params}`)
+      const from = fromDate ? Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000) : undefined
+      const to = toDate ? Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000) : undefined
+      return client.messagePage(wxid, {
+        session: sessionUsername ?? '',
+        before: before ?? undefined,
+        limit: 50,
+        revokeMode,
+        q: query || undefined,
+        kind,
+        sender,
+        from: from != null && Number.isFinite(from) ? from : undefined,
+        to: to != null && Number.isFinite(to) ? to : undefined,
+        includeRevoked: query ? revokeMode === 'original' : undefined,
+      })
     },
-    [wxid, sessionUsername, query, kind, sender, fromDate, toDate, revokeMode],
+    [client, wxid, sessionUsername, query, kind, sender, fromDate, toDate, revokeMode],
   )
 
   useEffect(() => {
@@ -402,8 +397,7 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
         ) : null}
         {rows.map((row, index) => {
           const { message } = row
-          const kind = message.kind ?? inferKind(message)
-          const centered = centeredMessageText(message, kind)
+          const centered = centeredMessageText(message)
           const highlight = !!query && index === hitIndex
           return (
             <Fragment key={`${message.localId}-${message.serverId ?? ''}`}>
@@ -450,8 +444,7 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
         <div className="px-3 pb-6 pt-2">
           {rows.map((row) => {
             const { message } = row
-            const kind = message.kind ?? inferKind(message)
-            const centered = centeredMessageText(message, kind)
+            const centered = centeredMessageText(message)
             return (
               <Fragment key={`${message.localId}-${message.serverId ?? ''}`}>
                 {row.showTime ? <TimeSeparator ts={message.createTime} /> : null}
@@ -511,6 +504,7 @@ function MessageRow({
   highlight,
   variant = 'mobile',
 }: MessageRowProps) {
+  const client = useWechatClient()
   const mine = message.isSend
   const sender = message.sender ?? '?'
   const senderName = message.senderDisplayName || sender
@@ -531,7 +525,7 @@ function MessageRow({
       <Avatar
         name={senderName}
         seed={sender}
-        src={api.avatarUrl(wxid, mine ? wxid : sender)}
+        src={client.avatarUrl(wxid, mine ? wxid : sender)}
         className="h-[38px] w-[38px] text-[15px]"
         eager={eagerImages}
       />
@@ -557,7 +551,7 @@ function MessageRow({
               title="复制消息"
               onClick={(e) => {
                 e.stopPropagation()
-                void navigator.clipboard?.writeText(message.content ?? '')
+                void navigator.clipboard?.writeText(message.content)
               }}
             >
               <Copy className="h-3 w-3" />
@@ -581,14 +575,17 @@ interface MessageBodyProps {
 }
 
 function MessageBody({ message, session, wxid, mine, onImage, query, variant = 'mobile' }: MessageBodyProps) {
+  const client = useWechatClient()
   const isPc = variant === 'pc'
   const [miniCoverFailed, setMiniCoverFailed] = useState(false)
-  useEffect(() => setMiniCoverFailed(false), [message.appThumbMd5, message.appThumbUrl])
-  const miniCoverSrc = message.appThumbMd5
-    ? api.mediaUrl(
-        `/api/web/${wxid}/image?session=${encodeURIComponent(session.username)}&md5=${message.appThumbMd5}&t=${message.createTime}`,
-      )
-    : message.appThumbUrl || null
+  const thumb =
+    message.kind === 'link' || message.kind === 'miniprogram' || message.kind === 'sticker'
+      ? message
+      : null
+  useEffect(() => setMiniCoverFailed(false), [thumb?.appThumbMd5, thumb?.appThumbUrl])
+  const miniCoverSrc = thumb
+    ? client.thumbnailUrl(wxid, session.username, thumb.appThumbMd5, message.createTime, thumb.appThumbUrl)
+    : null
   const showMiniCover = !!miniCoverSrc && !miniCoverFailed
   const bubble = cn(
     'relative inline-block max-w-full whitespace-pre-wrap break-words px-3 py-2 text-left text-[15px] leading-[1.45]',
@@ -616,7 +613,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
         : "before:absolute before:left-[-5px] before:top-[15px] before:border-y-[5px] before:border-r-[5px] before:border-y-transparent before:border-r-white before:content-['']",
   )
 
-  if (message.isRevoke) {
+  if (message.kind === 'revoke') {
     return (
       <div className="rounded-[6px] bg-white px-3 py-2 text-left text-[15px]">
         {message.revokeOriginal ? (
@@ -629,20 +626,16 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  const kind = message.kind ?? inferKind(message)
-
-  if (kind === 'text') {
+  if (message.kind === 'text') {
     return (
       <div className={bubble}>
-        <RichText text={message.content ?? ''} query={query} />
+        <RichText text={message.content} query={query} />
       </div>
     )
   }
 
-  if (kind === 'image' && message.imageMd5) {
-    const src = api.mediaUrl(
-      `/api/web/${wxid}/image?session=${encodeURIComponent(session.username)}&md5=${message.imageMd5}&t=${message.createTime}`,
-    )
+  if (message.kind === 'image' && message.imageMd5) {
+    const src = client.imageUrl(wxid, session.username, message.imageMd5, message.createTime)
     return (
       <button onClick={() => onImage?.(src)} className="block overflow-hidden rounded-[6px]">
         <img src={src} alt="" className="max-h-[300px] max-w-full object-cover" loading="lazy" />
@@ -650,8 +643,8 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'video' && message.videoMd5) {
-    const src = api.mediaUrl(`/api/web/${wxid}/video?md5=${message.videoMd5}&t=${message.createTime}`)
+  if (message.kind === 'video' && message.videoMd5) {
+    const src = client.videoUrl(wxid, message.videoMd5, message.createTime)
     return (
       <div className="overflow-hidden rounded-[6px]">
         <video src={src} controls preload="metadata" className="max-h-[300px] max-w-full" />
@@ -659,7 +652,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'voice') {
+  if (message.kind === 'voice') {
     const seconds = message.voiceSeconds ?? 0
     const width = Math.min(240, 68 + seconds * 6)
     return (
@@ -670,16 +663,16 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'emoji') {
-    const content = message.content ?? ''
+  if (message.kind === 'emoji') {
+    const content = message.content
     return (
       <div className={bubble}>
-        {content && !content.includes('<') ? <RichText text={content} query={query} /> : '[表情]'}
+        {content ? <RichText text={content} query={query} /> : '[表情]'}
       </div>
     )
   }
 
-  if (kind === 'transfer' && isPc) {
+  if (message.kind === 'transfer' && isPc) {
     return (
       <div className={cn(orangeCard, 'w-[245px]')}>
         <div className="p-3">
@@ -703,7 +696,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'transfer') {
+  if (message.kind === 'transfer') {
     return (
       <div className={cn(orangeCard, 'w-[236px]')}>
         <div className={cn('flex items-center pt-3 pb-3', mine ? 'pl-[12px] pr-[17px]' : 'pl-[17px] pr-[12px]')}>
@@ -728,7 +721,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'redpacket' && isPc) {
+  if (message.kind === 'redpacket' && isPc) {
     return (
       <div className={cn(orangeCard, 'w-[245px] px-3 py-2.5')}>
         <div className="flex items-start gap-2.5">
@@ -754,7 +747,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'redpacket') {
+  if (message.kind === 'redpacket') {
     return (
       <div className={cn(orangeCard, 'w-[236px]')}>
         <div className={cn('flex items-center pt-3 pb-3', mine ? 'pl-[16px] pr-[16px]' : 'pl-[20px] pr-[12px]')}>
@@ -781,7 +774,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'miniprogram' && isPc) {
+  if (message.kind === 'miniprogram' && isPc) {
     return (
       <div className={cn(whiteCard, 'w-[245px]')}>
         <div className="px-3 pt-2.5">
@@ -830,7 +823,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'miniprogram') {
+  if (message.kind === 'miniprogram') {
     return (
       <div className={cn(whiteCard, 'w-[260px]')}>
         <div className="px-[10px] pt-3">
@@ -880,7 +873,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'channels') {
+  if (message.kind === 'channels') {
     return (
       <div
         className={cn(
@@ -933,7 +926,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'chatrecord') {
+  if (message.kind === 'chatrecord') {
     const preview = (message.linkDesc ?? '').trim()
     if (isPc) {
       return (
@@ -972,7 +965,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'location') {
+  if (message.kind === 'location') {
     return (
       <div className={bubble}>
         <MapPin className="mr-1 inline h-4 w-4 text-wx-link" />
@@ -986,7 +979,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'card') {
+  if (message.kind === 'card') {
     return (
       <div className={bubble}>
         <div className="font-medium text-wx-link">
@@ -999,7 +992,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'quote') {
+  if (message.kind === 'quote') {
     return (
       <div className={bubble}>
         <div className="mb-1 border-l-2 border-wx-border pl-2 text-[13px] text-wx-muted">
@@ -1010,7 +1003,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
         </div>
         <div className="whitespace-pre-wrap break-words">
           <RichText
-            text={message.linkTitle ?? (message.content && !message.content.includes('<') ? message.content : '')}
+            text={message.content}
             query={query}
           />
         </div>
@@ -1018,7 +1011,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'link') {
+  if (message.kind === 'link') {
     if (message.appType === 1) {
       return (
         <div className={bubble}>
@@ -1069,15 +1062,15 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'solitaire') {
+  if (message.kind === 'solitaire') {
     return (
       <div className={bubble}>
-        <RichText text={message.linkTitle ?? ''} query={query} />
+        <RichText text={message.content} query={query} />
       </div>
     )
   }
 
-  if (kind === 'channelslive') {
+  if (message.kind === 'channelslive') {
     return (
       <div className={cn(whiteCard, isPc ? 'w-[245px]' : 'w-[260px] max-w-full')}>
         <div className="p-3">
@@ -1112,7 +1105,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'sticker') {
+  if (message.kind === 'sticker') {
     if (showMiniCover) {
       return (
         <img
@@ -1127,7 +1120,7 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     return <div className={bubble}>[表情]</div>
   }
 
-  if (kind === 'file') {
+  if (message.kind === 'file') {
     const ext = (message.fileExt || message.linkTitle?.split('.').pop() || '').toLowerCase().replace(/^\./, '')
     const size = formatFileSize(message.fileSize)
     return (
@@ -1153,11 +1146,11 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
     )
   }
 
-  if (kind === 'pat' || kind === 'voip' || kind === 'system') {
+  if (message.kind === 'pat' || message.kind === 'voip' || message.kind === 'system') {
     return (
       <div className="my-1 whitespace-pre-wrap break-words text-center text-[12px] leading-5 text-wx-hint">
         <RichText
-          text={message.systemText ?? extractXmlValue(message.content, 'replacemsg') ?? message.content ?? ''}
+          text={message.content}
           query={query}
         />
       </div>
@@ -1171,40 +1164,11 @@ function MessageBody({ message, session, wxid, mine, onImage, query, variant = '
   )
 }
 
-function centeredMessageText(message: Message, kind: string): string | null {
-  if (kind === 'pat') return message.systemText ?? message.linkTitle ?? ''
-  if (kind === 'voip') return message.systemText ?? ''
-  if (kind === 'system') {
-    return message.systemText ?? extractXmlValue(message.content, 'replacemsg') ?? message.content ?? ''
+function centeredMessageText(message: Message): string | null {
+  if (message.kind === 'pat' || message.kind === 'voip' || message.kind === 'system') {
+    return message.content
   }
   return null
-}
-
-function inferKind(message: Message): string {
-  if (message.kind) return message.kind
-  switch (message.localType) {
-    case 1:
-      return 'text'
-    case 3:
-      return 'image'
-    case 34:
-      return 'voice'
-    case 42:
-      return 'card'
-    case 43:
-      return 'video'
-    case 47:
-      return 'emoji'
-    case 48:
-      return 'location'
-    case 49:
-      return 'link'
-    case 10000:
-    case 10002:
-      return 'system'
-    default:
-      return 'other'
-  }
 }
 
 function WeappGlyph({ className }: { className?: string }) {

@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
 import { BadgeCheck, ChevronDown, Newspaper, Plus, Search } from 'lucide-react'
-import type { Session } from '@/lib/types'
+import type { Session } from '@/lib/generated/contract'
 import { buildChatRows, type GroupRow } from '@/lib/sessions'
 import { fmtTime } from '@/lib/format'
-import { api } from '@/lib/api'
+import { useWechatClient } from '@/lib/clientContext'
 import { cn } from '@/lib/utils'
 import { Avatar } from '@/components/Avatar'
 import { Input } from '@/components/ui/input'
@@ -31,6 +31,7 @@ function loadExpanded(wxid: string): Record<string, boolean> {
 }
 
 export function SessionList({ wxid, sessions, error, selected, onSelect, onOpenContacts }: SessionListProps) {
+  const client = useWechatClient()
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => loadExpanded(wxid))
 
@@ -102,7 +103,7 @@ export function SessionList({ wxid, sessions, error, selected, onSelect, onOpenC
               <Avatar
                 name={row.session.displayName}
                 seed={row.session.username}
-                src={api.avatarUrl(wxid, row.session.username, row.session.avatarMd5)}
+                src={client.avatarUrl(wxid, row.session.username, row.session.avatarMd5)}
                 unread={row.session.unreadCount}
                 className="h-10 w-10"
               />
@@ -150,6 +151,7 @@ interface FolderRowProps {
 }
 
 function FolderRow({ row, open, wxid, onOpenChange, onSelect, selected }: FolderRowProps) {
+  const client = useWechatClient()
   const Icon = row.key === 'subscription' ? Newspaper : BadgeCheck
   const holderSummary = row.holder?.summary ?? row.members[0]?.summary ?? ''
   const lastSeen = row.holder?.lastTimestamp ?? row.members[0]?.lastTimestamp ?? null
@@ -203,7 +205,7 @@ function FolderRow({ row, open, wxid, onOpenChange, onSelect, selected }: Folder
             <Avatar
               name={member.displayName}
               seed={member.username}
-              src={api.avatarUrl(wxid, member.username, member.avatarMd5)}
+              src={client.avatarUrl(wxid, member.username, member.avatarMd5)}
               unread={member.unreadCount}
               className="h-8 w-8 text-sm"
             />

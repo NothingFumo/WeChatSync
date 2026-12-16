@@ -1,26 +1,22 @@
 import { useEffect, useState } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import type { ReactNode } from 'react'
-import { api } from '@/lib/api'
+import { useWechatClient } from '@/lib/clientContext'
 import { LoginPage } from '@/pages/LoginPage'
 import { AccountsPage } from '@/pages/AccountsPage'
 import { ClientsPage } from '@/pages/ClientsPage'
 import { MainPage } from '@/pages/MainPage'
 
-interface StatusResponse {
-  passwordSet: boolean
-  authenticated: boolean
-}
-
 function RequireAuth({ children }: { children: ReactNode }) {
+  const client = useWechatClient()
   const [authenticated, setAuthenticated] = useState<boolean | null>(null)
 
   useEffect(() => {
-    api
-      .get<StatusResponse>('/api/web/status')
+    client
+      .status()
       .then((s) => setAuthenticated(s.authenticated))
       .catch(() => setAuthenticated(false))
-  }, [])
+  }, [client])
 
   if (authenticated === null) return null
   if (!authenticated) return <Navigate to="/login" replace />

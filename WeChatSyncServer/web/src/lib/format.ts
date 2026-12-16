@@ -42,12 +42,6 @@ export function avatarColor(seed: string): string {
   return PALETTE[hash % PALETTE.length]
 }
 
-export function extractXmlValue(xml: string | null | undefined, tag: string): string | null {
-  if (!xml) return null
-  const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, 'i').exec(xml)
-  return match ? match[1].trim() : null
-}
-
 /**
  * 朋友圈媒体 URL：解 HTML 实体、升级 https，并把缩略图尺寸段（/150、/200、/480）换成 /0 取原图。
  */

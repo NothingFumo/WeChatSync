@@ -1,20 +1,21 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api } from '@/lib/api'
-import type { Profile } from '@/lib/types'
+import { useWechatClient } from '@/lib/clientContext'
+import type { Profile } from '@/lib/generated/contract'
 import { Avatar } from '@/components/Avatar'
 import { Button } from '@/components/ui/button'
 
 export function MeView({ wxid }: { wxid: string }) {
   const navigate = useNavigate()
+  const client = useWechatClient()
   const [profile, setProfile] = useState<Profile | null>(null)
 
   useEffect(() => {
-    api
-      .get<Profile>(`/api/web/${wxid}/profile`)
+    client
+      .profile(wxid)
       .then(setProfile)
       .catch(() => undefined)
-  }, [wxid])
+  }, [client, wxid])
 
   const name = profile?.nickname || wxid
   return (
@@ -27,7 +28,7 @@ export function MeView({ wxid }: { wxid: string }) {
           <Avatar
             name={name}
             seed={wxid}
-            src={api.avatarUrl(wxid, wxid, profile?.avatarMd5)}
+            src={client.avatarUrl(wxid, wxid, profile?.avatarMd5)}
             className="h-14 w-14 rounded-[6px] text-[18px]"
           />
           <div className="min-w-0">

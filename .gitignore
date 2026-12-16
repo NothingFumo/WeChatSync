@@ -76,3 +76,6 @@ WeChatSyncServer/web/node_modules/
 
 ## Local scratch workspace
 .scratch/
+
+## 真实截屏对照素材（本地采集，不入库）
+captures/

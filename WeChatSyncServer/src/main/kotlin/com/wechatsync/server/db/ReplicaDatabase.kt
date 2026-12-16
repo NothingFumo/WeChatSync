@@ -24,9 +24,19 @@ data class SyncedRow(
 class ReplicaDatabase private constructor(
     val dbPath: Path,
     private val keyHex: String,
+    private val isFts: Boolean,
 ) {
     private val log = LoggerFactory.getLogger("ReplicaDatabase")
-    private val isFts = dbPath.toString().replace('\\', '/').contains("message_fts.db")
+
+    /**
+     * 语义表 → 处理器注册表。客户端触发器产生的语义表（归档 / 朋友圈归档 / 墓碑）
+     * 在这里一行一类；新增一类语义表不改 applyBatch。
+     */
+    private val semanticHandlers: List<Pair<(String) -> Boolean, (SqlcipherDb, SyncedRow) -> Unit>> = listOf(
+        Pair({ name -> ReplicaSchema.isArchiveTable(name) }, { db, row -> handleArchiveRow(db, row) }),
+        Pair({ name -> name == ReplicaSchema.SNS_ARCHIVE_TABLE }, { db, row -> handleSnsArchiveRow(db, row) }),
+        Pair({ name -> name == ReplicaSchema.TOMBSTONE_TABLE }, { db, row -> handleTombstone(db, row) }),
+    )
 
     /**
      * 应用一批变更,返回实际写入行数。整个批次一个事务。
@@ -61,12 +71,7 @@ class ReplicaDatabase private constructor(
                         val serverId = (row.values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
                         val idempotentByKey = serverId != null || businessKeyOf(row.values) != null
                         if (!idempotentByKey && !seen.add(key)) continue
-                        when {
-                            row.tableName.startsWith(ARCHIVE_PREFIX) -> handleArchiveRow(db, row)
-                            row.tableName == SNS_ARCHIVE_TABLE -> handleSnsArchiveRow(db, row)
-                            row.tableName == TOMBSTONE_TABLE -> handleTombstone(db, row)
-                            else -> writeRow(db, row)
-                        }
+                        applyRow(db, row)
                         // 消息行（带 server_id）靠 server_id upsert 幂等，不再逐行记 meta
                         if (!idempotentByKey) insertMeta(db, key)
                         applied++
@@ -79,6 +84,12 @@ class ReplicaDatabase private constructor(
                 }
             }
         }
+    }
+
+    /** 按表角色选择处理器：语义表走各自 handler，普通表走统一写路径。 */
+    private fun applyRow(db: SqlcipherDb, row: SyncedRow) {
+        val handler = semanticHandlers.firstOrNull { (matches, _) -> matches(row.tableName) }?.second
+        if (handler != null) handler(db, row) else writeRow(db, row)
     }
 
     /**
@@ -143,7 +154,7 @@ class ReplicaDatabase private constructor(
     private fun writeRow(db: SqlcipherDb, row: SyncedRow) {
         val values = row.values
         if (values.isEmpty()) return
-        if (isFts && row.tableName.endsWith("_content", ignoreCase = true)) {
+        if (isFts && ReplicaSchema.isContentShadowTable(row.tableName)) {
             // _content 是 FTS5 内部影子表：只写虚拟表，由 FTS5 维护内容与索引
             indexFtsRow(db, row)
             return
@@ -210,10 +221,10 @@ class ReplicaDatabase private constructor(
             "$verb $table (${cols.joinToString(",") { quote(it) }}) VALUES ($placeholders)",
             params,
         )
-        if (isFts && row.tableName.endsWith("_content", ignoreCase = true)) {
+        if (isFts && ReplicaSchema.isContentShadowTable(row.tableName)) {
             indexFtsRow(db, row)
         }
-        if (isFts && row.tableName.endsWith("_session_delete_info", ignoreCase = true)) {
+        if (isFts && ReplicaSchema.isSessionDeleteInfoTable(row.tableName)) {
             applyFtsDeletion(db, values)
         }
     }
@@ -226,9 +237,9 @@ class ReplicaDatabase private constructor(
         val sessionId = (values["session_id"] as? Number)?.toLong() ?: return
         val start = (values["start_local_id"] as? Number)?.toLong() ?: return
         val end = (values["end_local_id"] as? Number)?.toLong() ?: return
-        for (shard in 0..3) {
-            val fts = "message_fts_v4_$shard"
-            val aux = "message_fts_v4_aux_$shard"
+        for (shard in 0 until ReplicaSchema.FTS_SHARD_COUNT) {
+            val fts = ReplicaSchema.ftsTable(shard)
+            val aux = ReplicaSchema.ftsAuxTable(shard)
             if (!tableExists(db, fts) || !tableExists(db, aux)) continue
             val ids = runCatching {
                 db.query(
@@ -277,7 +288,7 @@ class ReplicaDatabase private constructor(
     /** 归档行:先保留归档行,再对主表执行幂等删除。 */
     private fun handleArchiveRow(db: SqlcipherDb, row: SyncedRow) {
         writeRow(db, row)
-        val sourceTable = row.tableName.removePrefix(ARCHIVE_PREFIX)
+        val sourceTable = ReplicaSchema.archiveSourceOf(row.tableName)
         if (sourceTable == row.tableName || sourceTable.isEmpty()) return
         val source = quote(sourceTable)
         val serverId = (row.values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
@@ -294,8 +305,8 @@ class ReplicaDatabase private constructor(
         val tid = (row.values["tid"] as? Number)?.toLong()
         val sourceRowid = (row.values["_wcs_source_rowid"] as? Number)?.toLong()
         when {
-            tid != null -> db.execute("DELETE FROM ${quote(SNS_SOURCE_TABLE)} WHERE tid = ?", listOf(tid))
-            sourceRowid != null -> db.execute("DELETE FROM ${quote(SNS_SOURCE_TABLE)} WHERE rowid = ?", listOf(sourceRowid))
+            tid != null -> db.execute("DELETE FROM ${quote(ReplicaSchema.SNS_SOURCE_TABLE)} WHERE tid = ?", listOf(tid))
+            sourceRowid != null -> db.execute("DELETE FROM ${quote(ReplicaSchema.SNS_SOURCE_TABLE)} WHERE rowid = ?", listOf(sourceRowid))
         }
     }
 
@@ -312,7 +323,7 @@ class ReplicaDatabase private constructor(
         val target = row.values["target"] as? String
         val keyValue = row.values["key_value"] as? String
         if (target.isNullOrEmpty() || keyValue.isNullOrEmpty()) return
-        val (table, column) = TOMBSTONE_TARGETS[target] ?: return
+        val (table, column) = ReplicaSchema.TOMBSTONE_TARGETS[target] ?: return
         if (!tableExists(db, table)) return
         db.execute("DELETE FROM ${quote(table)} WHERE ${quote(column)} = ?", listOf(keyValue))
     }
@@ -346,19 +357,10 @@ class ReplicaDatabase private constructor(
     private fun metaKey(table: String, rowId: Long) = "row:$table:$rowId"
 
     companion object {
-        private const val ARCHIVE_PREFIX = "_wcs_anti_revoke_archive_"
-        private const val SNS_ARCHIVE_TABLE = "_wcs_sns_timeline_archive"
-        private const val SNS_SOURCE_TABLE = "SnsTimeLine"
-        private const val TOMBSTONE_TABLE = "_wcs_tombstone"
-        private const val SESSION_SOURCE_TABLE = "SessionTable"
-
-        /** 墓碑 target -> 目标表与业务键列（白名单，避免墓碑成为任意删表的入口）。 */
-        private val TOMBSTONE_TARGETS: Map<String, Pair<String, String>> = mapOf(
-            "session" to (SESSION_SOURCE_TABLE to "username"),
-            "contact" to ("contact" to "username"),
-        )
         private val pathLocks = ConcurrentHashMap<String, Any>()
 
-        fun open(dbPath: Path, keyHex: String): ReplicaDatabase = ReplicaDatabase(dbPath, keyHex)
+        /** isFts 由调用方（ReplicaStore）按库角色显式传入，写入端不再从路径猜。 */
+        fun open(dbPath: Path, keyHex: String, isFts: Boolean = false): ReplicaDatabase =
+            ReplicaDatabase(dbPath, keyHex, isFts)
     }
 }

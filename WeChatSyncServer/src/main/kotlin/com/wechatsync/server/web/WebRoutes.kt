@@ -28,7 +28,6 @@ import kotlinx.serialization.Serializable
 import org.slf4j.LoggerFactory
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import kotlin.io.path.createDirectories
 
 /**
@@ -48,9 +47,11 @@ fun Route.webRoutes(
     layout: StorageLayout,
     controlStore: ClientControlModule,
     replicaStore: ReplicaStore,
+    snsMedia: SnsMediaFetcher = HttpSnsMediaFetcher(layout.dataDir.resolve("media-cache").resolve("sns")),
 ) {
     val log = LoggerFactory.getLogger("WebRoutes")
     val queries = WebQueries(layout, replicaStore)
+    val media = MediaLocator(layout, replicaStore)
     val keys = KeyReader(layout)
     val mediaCache = layout.dataDir.resolve("media-cache")
     val mediaDecrypt = MediaDecryptService(mediaCache)
@@ -190,13 +191,13 @@ fun Route.webRoutes(
                 return@get
             }
             val decrypted = mediaDecrypt.decryptCached(wxid, md5) {
-                val dat = queries.resolveImageDat(wxid, session, md5, createTime)
+                val dat = media.resolveImageDat(wxid, session, md5, createTime)
                     ?: return@decryptCached null
                 val raw = runCatching { Files.readAllBytes(dat) }.getOrNull() ?: return@decryptCached null
                 DatDecryptor.decrypt(raw, accountKeys.imageXorKey!!, accountKeys.imageAesKey)
             }
             if (decrypted == null) {
-                val datExists = queries.resolveImageDat(wxid, session, md5, createTime) != null
+                val datExists = media.resolveImageDat(wxid, session, md5, createTime) != null
                 call.respond(
                     if (datExists) HttpStatusCode.UnsupportedMediaType else HttpStatusCode.NotFound,
                     ErrorResponse(if (datExists) "不支持的图片格式(wxgf 等)" else "图片文件未同步"),
@@ -220,7 +221,7 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法 md5"))
                 return@get
             }
-            val file = queries.resolveVideoFile(wxid, md5, createTime)
+            val file = media.resolveVideoFile(wxid, md5, createTime)
                 ?: run {
                     call.respond(HttpStatusCode.NotFound, ErrorResponse("视频文件未同步"))
                     return@get
@@ -249,7 +250,7 @@ fun Route.webRoutes(
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("缺少 user/md5"))
                 return@get
             }
-            val avatarBytes = queries.avatarBytes(wxid, user, md5)
+            val avatarBytes = media.avatarBytes(wxid, user, md5)
                 ?: run {
                     call.respond(HttpStatusCode.NotFound, ErrorResponse("头像未找到"))
                     return@get
@@ -258,87 +259,26 @@ fun Route.webRoutes(
             call.respondBytes(avatarBytes, detectImageType(avatarBytes) ?: ContentType.Image.JPEG)
         }
 
-        // 朋友圈媒体代理：直链校验微信 UA（带 Referer 会返回占位图），由服务端拉取并落盘缓存
+        // 朋友圈媒体代理：URL 校验、白名单、UA、上限与缓存都在 SnsMedia 模块内
         get("/{wxid}/sns-media") {
             val raw = call.request.queryParameters["url"]?.trim().orEmpty()
-            val uri = runCatching { java.net.URI(raw) }.getOrNull()
-            if (uri == null || uri.scheme?.lowercase() != "https" || !isAllowedSnsHost(uri.host)) {
-                call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法的朋友圈媒体地址"))
-                return@get
-            }
-            val cacheDir = mediaCache.resolve("sns")
-            cacheDir.createDirectories()
-            val key = sha256Hex(raw)
-            val cached = cacheDir.resolve(key)
-            var payload = if (Files.isRegularFile(cached)) {
-                runCatching { Files.readAllBytes(cached) }.getOrNull()
-            } else null
-            if (payload == null) {
-                payload = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    fetchSnsMedia(uri)?.also { data ->
-                        runCatching {
-                            val tmp = cacheDir.resolve("$key.tmp")
-                            Files.write(tmp, data)
-                            Files.move(tmp, cached, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-                        }
-                    }
+            when (val result = snsMedia.fetch(raw)) {
+                is SnsMediaResult.Bytes -> {
+                    call.response.headers.append("Cache-Control", "public, max-age=86400")
+                    call.respondBytes(
+                        result.payload,
+                        detectImageType(result.payload) ?: detectVideoType(result.payload) ?: ContentType.Application.OctetStream,
+                    )
                 }
+                SnsMediaResult.InvalidUrl ->
+                    call.respond(HttpStatusCode.BadRequest, ErrorResponse("非法的朋友圈媒体地址"))
+                SnsMediaResult.Failed ->
+                    call.respond(HttpStatusCode.BadGateway, ErrorResponse("朋友圈媒体下载失败"))
             }
-            if (payload == null) {
-                call.respond(HttpStatusCode.BadGateway, ErrorResponse("朋友圈媒体下载失败"))
-                return@get
-            }
-            call.response.headers.append("Cache-Control", "public, max-age=86400")
-            call.respondBytes(
-                payload,
-                detectImageType(payload) ?: detectVideoType(payload) ?: ContentType.Application.OctetStream,
-            )
         }
     }
 }
 
-
-private val snsHttpClient: java.net.http.HttpClient = java.net.http.HttpClient.newBuilder()
-    .connectTimeout(java.time.Duration.ofSeconds(10))
-    .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
-    .build()
-
-private const val SNS_USER_AGENT = "MicroMessenger Client"
-
-private const val SNS_MAX_BYTES = 32L * 1024 * 1024
-
-/** 朋友圈媒体只允许腾讯内容域，避免代理变成开放 SSRF。 */
-private fun isAllowedSnsHost(host: String?): Boolean {
-    val h = host?.lowercase() ?: return false
-    return h == "qq.com" || h.endsWith(".qq.com") ||
-        h == "qpic.cn" || h.endsWith(".qpic.cn") ||
-        h == "weixin.qq.com" || h.endsWith(".weixin.qq.com")
-}
-
-/** 朋友圈直链要求 MicroMessenger Client UA，且不能带 Referer；失败或超限返回 null。 */
-private fun fetchSnsMedia(uri: java.net.URI): ByteArray? = runCatching {
-    val request = java.net.http.HttpRequest.newBuilder(uri)
-        .timeout(java.time.Duration.ofSeconds(30))
-        .header("User-Agent", SNS_USER_AGENT)
-        .header("Accept", "*/*")
-        .GET()
-        .build()
-    val response = snsHttpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofInputStream())
-    if (response.statusCode() !in 200..299) return null
-    response.body().use { input ->
-        val out = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > SNS_MAX_BYTES) return null
-            out.write(buffer, 0, read)
-        }
-        out.toByteArray()
-    }
-}.getOrNull()
 
 private fun detectVideoType(data: ByteArray): ContentType? = when {
     data.size >= 12 &&
@@ -349,11 +289,6 @@ private fun detectVideoType(data: ByteArray): ContentType? = when {
         data[2] == 0xDF.toByte() && data[3] == 0xA3.toByte() -> ContentType("video", "webm")
     else -> null
 }
-
-private fun sha256Hex(text: String): String =
-    java.security.MessageDigest.getInstance("SHA-256")
-        .digest(text.toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
 
 private fun detectImageType(data: ByteArray): ContentType? = when {
     data.size >= 3 && data[0] == 0xFF.toByte() && data[1] == 0xD8.toByte() && data[2] == 0xFF.toByte() ->

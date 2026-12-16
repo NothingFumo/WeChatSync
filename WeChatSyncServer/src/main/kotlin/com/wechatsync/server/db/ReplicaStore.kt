@@ -61,7 +61,7 @@ class ReplicaStore(
         val poolKey = wxid + "|" + path.toAbsolutePath()
         val pooled = pool[poolKey] ?: synchronized(poolLock) {
             pool[poolKey] ?: runCatching {
-                val isFts = path.toString().replace('\\', '/').contains("message_fts.db")
+                val isFts = ReplicaSchema.isFtsDb(path)
                 Pooled(SqlcipherDb.open(path, key, readOnly = true, registerTokenizer = isFts))
             }.onFailure {
                 log.warn("打开加密库失败 {}: {}", path.fileName, it.message)
@@ -75,7 +75,7 @@ class ReplicaStore(
     fun applyBatch(wxid: String, dbRelativePath: String, schema: List<String>, rows: List<SyncedRow>): Int? {
         val path = layout.resolveDbTarget(wxid, dbRelativePath) ?: return null
         val key = keyProvider(wxid) ?: return null
-        return ReplicaDatabase.open(path, key).applyBatch(schema, rows)
+        return ReplicaDatabase.open(path, key, isFts = ReplicaSchema.isFtsDb(path)).applyBatch(schema, rows)
     }
 
     fun listMessageDbs(wxid: String): List<Path> {

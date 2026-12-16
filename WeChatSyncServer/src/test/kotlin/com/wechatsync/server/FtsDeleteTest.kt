@@ -30,7 +30,7 @@ class FtsDeleteTest {
             "message_fts_v4_aux_0", id,
             mapOf("session_id" to 1L, "message_local_id" to id, "sort_seq" to (100L + id)),
         )
-        ReplicaDatabase.open(ftsPath, key).applyBatch(
+        ReplicaDatabase.open(ftsPath, key, isFts = true).applyBatch(
             schema,
             listOf(content(1, "hello one"), aux(1), content(2, "hello two"), aux(2)),
         )
@@ -53,7 +53,7 @@ class FtsDeleteTest {
         val ftsPath = layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db")!!
         assertEquals(2 to 2, counts(ftsPath))
 
-        ReplicaDatabase.open(ftsPath, key).applyBatch(
+        ReplicaDatabase.open(ftsPath, key, isFts = true).applyBatch(
             emptyList(),
             listOf(
                 SyncedRow(

@@ -26,7 +26,7 @@ class FtsReplicaTest {
             SyncedRow("message_fts_v4_0_content", 1, mapOf("id" to 1L, "c0" to "hello world")),
             SyncedRow("message_fts_v4_aux_0", 1, mapOf("session_id" to 1L, "sort_seq" to 100L, "message_local_id" to 1L)),
         )
-        assertEquals(2, ReplicaDatabase.open(dbPath, key).applyBatch(schema, rows))
+        assertEquals(2, ReplicaDatabase.open(dbPath, key, isFts = true).applyBatch(schema, rows))
 
         SqlcipherDb.open(dbPath, key, registerTokenizer = true).use { db ->
             val hits = db.query(

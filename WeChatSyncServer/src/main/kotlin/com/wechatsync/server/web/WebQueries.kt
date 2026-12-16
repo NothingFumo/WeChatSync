@@ -2,6 +2,7 @@ package com.wechatsync.server.web
 
 import com.github.luben.zstd.ZstdInputStream
 import com.wechatsync.server.db.ReplicaHandle
+import com.wechatsync.server.db.ReplicaSchema
 import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.storage.StorageLayout
 import java.io.ByteArrayInputStream
@@ -345,7 +346,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         for (dbPath in replicaStore.listMessageDbs(wxid)) {
             val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
-                val archive = "_wcs_anti_revoke_archive_$table"
+                val archive = ReplicaSchema.archiveTable(table)
                 if (!c.hasTable(archive)) return@use
                 runCatching {
                     val placeholders = ids.joinToString(",") { "?" }
@@ -580,7 +581,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             val maxIndexed = if (sessionRowId != null) {
                 runCatching {
                     (fdb.queryOne(
-                        "SELECT COALESCE(MAX(end_local_id),0) AS m FROM message_fts_v4_range WHERE session_id = ?",
+                        "SELECT COALESCE(MAX(end_local_id),0) AS m FROM ${ReplicaSchema.FTS_RANGE_TABLE} WHERE session_id = ?",
                         listOf(sessionRowId),
                     )?.get("m") as? Number)?.toLong() ?: 0L
                 }.getOrDefault(0L)
@@ -606,9 +607,9 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             val fetchLimit = if (needsPostFilter) limit * 4 else limit
 
             val hits = ArrayList<FtsHit>()
-            for (shard in 0..3) {
-                val table = "message_fts_v4_$shard"
-                val aux = "message_fts_v4_aux_$shard"
+            for (shard in 0 until ReplicaSchema.FTS_SHARD_COUNT) {
+                val table = ReplicaSchema.ftsTable(shard)
+                val aux = ReplicaSchema.ftsAuxTable(shard)
                 if (!fdb.hasTable(table) || !fdb.hasTable(aux)) continue
                 val sql = buildString {
                     append("SELECT s.rowid AS rid, a.session_id AS sid, a.sort_seq AS seq, a.message_local_id AS mlid ")
@@ -715,7 +716,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             }
         }
         if (!includeRevoked) return null
-        val archive = "_wcs_anti_revoke_archive_$table"
+        val archive = ReplicaSchema.archiveTable(table)
         for (dbPath in candidates) {
             val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
@@ -746,7 +747,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         val originals = HashMap<Long, String>()
         val placeholders = ids.joinToString(",") { "?" }
         val table = "Msg_${md5Hex(sessionUsername)}"
-        val archive = "_wcs_anti_revoke_archive_$table"
+        val archive = ReplicaSchema.archiveTable(table)
         for (dbPath in replicaStore.listMessageDbs(wxid)) {
             val conn = replicaStore.openReadPath(wxid, dbPath) ?: continue
             conn.use { c ->
@@ -847,7 +848,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             runCatching {
                 val hasArchive = conn.query(
                     "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ? LIMIT 1",
-                    listOf("_wcs_sns_timeline_archive"),
+                    listOf(ReplicaSchema.SNS_ARCHIVE_TABLE),
                 ).isNotEmpty()
                 val where = mutableListOf<String>()
                 val whereParams = mutableListOf<Any?>()
@@ -872,7 +873,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                         append("SELECT tid, user_name, content FROM \"SnsTimeLine\"")
                         if (where.isNotEmpty()) append(" WHERE ").append(where.joinToString(" AND "))
                         append(" UNION ALL ")
-                        append("SELECT a.tid, a.user_name, a.content FROM \"_wcs_sns_timeline_archive\" a")
+                        append("SELECT a.tid, a.user_name, a.content FROM \"${ReplicaSchema.SNS_ARCHIVE_TABLE}\" a")
                         append(" WHERE NOT EXISTS (SELECT 1 FROM \"SnsTimeLine\" m WHERE m.tid = a.tid)")
                         if (where.isNotEmpty()) append(" AND ").append(where.joinToString(" AND "))
                         append(") ORDER BY tid DESC LIMIT ?")
@@ -954,81 +955,6 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         "location" -> moment.location != null
         "text" -> moment.media.isEmpty() && moment.location == null && !moment.text.isNullOrBlank()
         else -> true
-    }
-
-    // ---- 媒体定位 ----
-
-    /** 图片:mirror/msg/attach/{sessionMd5}/{yyyy-MM}/Img/{md5}.dat,优先高清,回退缩略图 */
-    fun resolveImageDat(wxid: String, session: String, md5: String, createTime: Long?): Path? {
-        if (!StorageLayout.MD5_PATTERN.matches(md5)) return null
-        val sessionDir = md5Hex(session)
-        val month = createTime?.let { java.time.Instant.ofEpochSecond(it).toString().substring(0, 7) }
-        val base = layout.mirrorDir(wxid).resolve("msg/attach/$sessionDir")
-        val candidates = mutableListOf<Path>()
-        if (month != null) {
-            candidates.add(base.resolve("$month/Img/$md5.dat"))
-            candidates.add(base.resolve("$month/Img/${md5}_t.dat"))
-        }
-        candidates.add(base.resolve("Img/$md5.dat"))
-        for (p in candidates) if (Files.isRegularFile(p)) return p
-        return scanForDat(base, md5)
-    }
-
-    /** 视频:mirror/msg/video/{yyyy-MM}/{md5}.mp4(未加密) */
-    fun resolveVideoFile(wxid: String, md5: String, createTime: Long?): Path? {
-        if (!StorageLayout.MD5_PATTERN.matches(md5)) return null
-        val base = layout.mirrorDir(wxid).resolve("msg/video")
-        val month = createTime?.let { java.time.Instant.ofEpochSecond(it).toString().substring(0, 7) }
-        val candidates = mutableListOf<Path>()
-        if (month != null) candidates.add(base.resolve("$month/$md5.mp4"))
-        candidates.add(base.resolve("$md5.mp4"))
-        for (p in candidates) if (Files.isRegularFile(p)) return p
-        return null
-    }
-
-    /** 头像:mirror/temp/head_image/{md5}(无扩展名) */
-    fun resolveAvatar(wxid: String, md5: String?): Path? {
-        if (md5.isNullOrBlank()) return null
-        if (!StorageLayout.MD5_PATTERN.matches(md5)) return null
-        val base = layout.mirrorDir(wxid).resolve("temp/head_image")
-        val exact = base.resolve(md5)
-        if (Files.isRegularFile(exact)) return exact
-        for (ext in listOf(".jpg", ".png", ".jpeg")) {
-            val p = base.resolve("$md5$ext")
-            if (Files.isRegularFile(p)) return p
-        }
-        return null
-    }
-
-    /**
-     * 头像字节：优先 head_image.db 的 image_buffer（按 username，来自行级同步的 BLOB），
-     * 回退 temp/head_image 下的缓存文件（按 md5）。
-     */
-    fun avatarBytes(wxid: String, username: String?, md5: String?): ByteArray? {
-        if (!username.isNullOrBlank()) {
-            replicaStore.openRead(wxid, "db_storage/head_image/head_image.db")?.use { conn ->
-                val blob = runCatching {
-                    conn.queryOne(
-                        "SELECT image_buffer FROM head_image WHERE username = ? LIMIT 1",
-                        listOf(username),
-                    )?.get("image_buffer") as? ByteArray
-                }.getOrNull()
-                if (blob != null && blob.isNotEmpty()) return blob
-            }
-        }
-        val file = resolveAvatar(wxid, md5) ?: return null
-        return runCatching { Files.readAllBytes(file) }.getOrNull()
-    }
-
-    private fun scanForDat(root: Path, md5: String): Path? {
-        if (!Files.isDirectory(root)) return null
-        return runCatching {
-            Files.walk(root, 4).use { s ->
-                s.filter { Files.isRegularFile(it) }
-                    .filter { it.fileName.toString().lowercase(Locale.ROOT).startsWith(md5) }
-                    .findFirst().orElse(null)
-            }
-        }.getOrNull()
     }
 
     // ---- 基础设施 ----

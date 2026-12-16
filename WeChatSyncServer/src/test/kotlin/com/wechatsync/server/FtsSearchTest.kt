@@ -25,7 +25,7 @@ class FtsSearchTest {
         Files.writeString(keysDir.resolve("1.txt"), "dbKey: $key\n")
 
         val ftsPath = layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db")!!
-        ReplicaDatabase.open(ftsPath, key).applyBatch(
+        ReplicaDatabase.open(ftsPath, key, isFts = true).applyBatch(
             listOf(
                 "CREATE VIRTUAL TABLE message_fts_v4_0 USING fts5(tokenize = 'MMFtsTokenizer disable_pinyin', " +
                     "acontent, message_local_id UNINDEXED, sort_seq UNINDEXED, local_type UNINDEXED, " +
@@ -143,7 +143,7 @@ class FtsSearchTest {
         }
         ftsRows += SyncedRow("name2id", 1, mapOf("id" to 1L, "username" to friend))
 
-        ReplicaDatabase.open(layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db")!!, key).applyBatch(
+        ReplicaDatabase.open(layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db")!!, key, isFts = true).applyBatch(
             listOf(
                 "CREATE VIRTUAL TABLE message_fts_v4_0 USING fts5(tokenize = 'MMFtsTokenizer disable_pinyin', " +
                     "acontent, message_local_id UNINDEXED, sort_seq UNINDEXED, local_type UNINDEXED, " +

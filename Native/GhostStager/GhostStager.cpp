@@ -222,6 +222,15 @@ static bool GhostLaunch(const wchar_t* target, const wchar_t* args) {
     SIZE_T got = 0;
     pNtReadVirtualMemory(hProcess, (BYTE*)pbi.PebBaseAddress + offsetof(MY_PEB, ImageBaseAddress), &imageBase, sizeof(imageBase), &got);
     if (!imageBase) imageBase = (PVOID)nt->OptionalHeader.ImageBase;
+    Log(L"pbi.Peb=%p imageBase=%p optImageBase=%p entryRva=0x%lx",
+        (void*)pbi.PebBaseAddress, imageBase, (void*)(ULONG_PTR)nt->OptionalHeader.ImageBase,
+        (unsigned long)nt->OptionalHeader.AddressOfEntryPoint);
+    {
+        BYTE probe[16] = {};
+        SIZE_T pr = 0;
+        NTSTATUS pst = pNtReadVirtualMemory(hProcess, imageBase, probe, sizeof(probe), &pr);
+        Log(L"probe base status=0x%08x read=%llu bytes=%02x %02x %02x %02x %02x %02x %02x %02x", pst, (unsigned long long)pr, probe[0], probe[1], probe[2], probe[3], probe[4], probe[5], probe[6], probe[7]);
+    }
     SIZE_T wr = 0;
     pNtWriteVirtualMemory(hProcess, (BYTE*)pbi.PebBaseAddress + offsetof(MY_PEB, ImageBaseAddress), &imageBase, sizeof(imageBase), &wr);
 

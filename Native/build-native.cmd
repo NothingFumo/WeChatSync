@@ -18,4 +18,9 @@ cl /nologo /O2 /GS /W3 /EHsc GhostStager.cpp /Fe:GhostStager.exe /link /SUBSYSTE
 if errorlevel 1 ( popd & exit /b 1 )
 popd
 
+pushd "%ROOT%\Native\AppInit"
+cl /nologo /O2 /GS /W3 /EHsc AppInitTest.cpp /Fe:AppInitTest.exe /link /SUBSYSTEM:CONSOLE /NOLOGO /OUT:AppInitTest.exe ntdll.lib
+if errorlevel 1 ( popd & exit /b 1 )
+popd
+
 exit /b 0

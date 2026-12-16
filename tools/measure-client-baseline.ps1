@@ -47,8 +47,8 @@ try {
     $nowCpu = $p.TotalProcessorTime
     $deltaMs = [int]($nowCpu - $prevCpu).TotalMilliseconds
     $prevCpu = $nowCpu
+    # 不剔除低 WorkingSet 样本：空闲约 5 分钟时 ProcessMemoryTrimmer 会把工作集裁到约 2MB，这是真实结果。
     $ws = $p.WorkingSet64
-    if ($ws -lt 16MB -or $ws -gt 8GB) { Write-Host "discard transient sample (ws=$([math]::Round($ws/1MB,2))MB)"; continue }
     $row = [pscustomobject]@{
       t_s            = [math]::Round($watch.Elapsed.TotalSeconds, 1)
       working_set_mb = [math]::Round($ws / 1MB, 2)

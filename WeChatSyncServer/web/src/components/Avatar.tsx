@@ -8,9 +8,10 @@ interface AvatarProps {
   src?: string | null
   unread?: number | null
   className?: string
+  eager?: boolean
 }
 
-export function Avatar({ name, seed, src, unread, className }: AvatarProps) {
+export function Avatar({ name, seed, src, unread, className, eager }: AvatarProps) {
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [src])
 
@@ -21,7 +22,7 @@ export function Avatar({ name, seed, src, unread, className }: AvatarProps) {
         <img
           src={src}
           alt=""
-          loading="lazy"
+          loading={eager ? 'eager' : 'lazy'}
           referrerPolicy="no-referrer"
           onError={() => setFailed(true)}
           className="h-full w-full rounded-[5px] object-cover"

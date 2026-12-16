@@ -51,6 +51,7 @@ fun Route.webRoutes(
 ) {
     val log = LoggerFactory.getLogger("WebRoutes")
     val queries = WebQueries(layout, replicaStore)
+    val messageReader = MessageReader(replicaStore)
     val media = MediaLocator(layout, replicaStore)
     val keys = KeyReader(layout)
     val mediaCache = layout.dataDir.resolve("media-cache")
@@ -129,7 +130,12 @@ fun Route.webRoutes(
             val before = call.request.queryParameters["before"]?.toLongOrNull()
             val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 50).coerceIn(1, 200)
             val revoke = call.request.queryParameters["revoke"]?.takeIf { it in setOf("marker", "original", "hide") } ?: "marker"
-            call.respond(queries.messages(wxid, session, before, limit, revoke))
+            call.respond(
+                messageReader.page(
+                    wxid,
+                    MessageQuery(session = session, before = before, limit = limit, revokeMode = revoke),
+                )
+            )
         }
 
         get("/{wxid}/search") {
@@ -147,7 +153,22 @@ fun Route.webRoutes(
             val sender = call.request.queryParameters["sender"]
             val from = call.request.queryParameters["from"]?.toLongOrNull()
             val to = call.request.queryParameters["to"]?.toLongOrNull()
-            call.respond(queries.search(wxid, q, session, before, limit, includeRevoked, kind, sender, from, to))
+            call.respond(
+                messageReader.page(
+                    wxid,
+                    MessageQuery(
+                        session = session,
+                        before = before,
+                        limit = limit,
+                        q = q,
+                        includeRevoked = includeRevoked,
+                        kind = kind,
+                        sender = sender,
+                        from = from,
+                        to = to,
+                    ),
+                )
+            )
         }
 
         get("/{wxid}/contacts") {

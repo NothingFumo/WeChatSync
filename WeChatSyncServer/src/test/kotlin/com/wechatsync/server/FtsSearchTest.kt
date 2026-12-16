@@ -5,7 +5,9 @@ import com.wechatsync.server.db.SyncedRow
 import com.wechatsync.server.storage.StorageLayout
 import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.web.KeyReader
-import com.wechatsync.server.web.WebQueries
+import com.wechatsync.server.web.MessageQuery
+import com.wechatsync.server.web.MessageReader
+import com.wechatsync.server.web.kindName
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -67,7 +69,8 @@ class FtsSearchTest {
     @Test
     fun `搜索命中并回查消息详情`() {
         val layout = seed()
-        val page = WebQueries(layout, ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }).search(wxid, "hello", friend, null, 10, false)
+        val page = MessageReader(ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey })
+            .page(wxid, MessageQuery(session = friend, q = "hello", limit = 10))
         assertEquals(1, page.messages.size)
         assertEquals("hi", page.messages[0].content)
         assertEquals(9001L, page.messages[0].serverId)
@@ -76,21 +79,21 @@ class FtsSearchTest {
     @Test
     fun `类型过滤在 SQL 里完成，不会因为先分页而丢结果`() {
         val layout = seedMany()
-        val queries = WebQueries(layout, ReplicaStore(layout) { w -> KeyReader(layout).latest(w)?.dbKey })
+        val queries = MessageReader(ReplicaStore(layout) { w -> KeyReader(layout).latest(w)?.dbKey })
 
         // 10 条命中里 5 条图片、5 条文本；limit=5 时若先分页再过滤，可能一条都取不到
-        val page = queries.search(wxid, "hello", friend, null, 5, false, kind = "image")
+        val page = queries.page(wxid, MessageQuery(session = friend, q = "hello", limit = 5, kind = "image"))
         assertEquals(5, page.messages.size)
-        assertTrue(page.messages.all { it.kind == "image" }, "只应返回图片消息")
+        assertTrue(page.messages.all { it.kindName() == "image" }, "只应返回图片消息")
     }
 
     @Test
     fun `时间范围按 create_time 过滤而不是 sort_seq`() {
         val layout = seedMany()
-        val queries = WebQueries(layout, ReplicaStore(layout) { w -> KeyReader(layout).latest(w)?.dbKey })
+        val queries = MessageReader(ReplicaStore(layout) { w -> KeyReader(layout).latest(w)?.dbKey })
 
         // seedMany 的 create_time = 1788000000 + i，sort_seq = 1000 + i（两者刻意不同步）
-        val page = queries.search(wxid, "hello", friend, null, 10, false, from = 1788000003L, to = 1788000005L)
+        val page = queries.page(wxid, MessageQuery(session = friend, q = "hello", limit = 10, from = 1788000003L, to = 1788000005L))
         assertEquals(3, page.messages.size)
         assertTrue(page.messages.all { it.createTime in 1788000003L..1788000005L })
     }
@@ -98,12 +101,12 @@ class FtsSearchTest {
     @Test
     fun `指定发送者时按 sender_id 在 SQL 里过滤`() {
         val layout = seedMany()
-        val queries = WebQueries(layout, ReplicaStore(layout) { w -> KeyReader(layout).latest(w)?.dbKey })
+        val queries = MessageReader(ReplicaStore(layout) { w -> KeyReader(layout).latest(w)?.dbKey })
 
         // seedMany 的 name2id 把 friend 映射为 rowid 1，索引里 sender_id 恒为 1
-        assertEquals(10, queries.search(wxid, "hello", friend, null, 10, false, sender = friend).messages.size)
+        assertEquals(10, queries.page(wxid, MessageQuery(session = friend, q = "hello", limit = 10, sender = friend)).messages.size)
         // 不存在的发送者直接返回空，而不是先取页再筛
-        assertEquals(0, queries.search(wxid, "hello", friend, null, 10, false, sender = "wxid_nobody").messages.size)
+        assertEquals(0, queries.page(wxid, MessageQuery(session = friend, q = "hello", limit = 10, sender = "wxid_nobody")).messages.size)
     }
 
     /** 10 条命中：偶数行是图片（local_type=3），奇数行是文本（local_type=1）。 */
@@ -171,16 +174,16 @@ class FtsSearchTest {
     @Test
     fun `查询语法字符按字面量处理而不炸掉搜索`() {
         val layout = seed()
-        val queries = WebQueries(layout, ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey })
+        val queries = MessageReader(ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey })
 
         // 未转义时 `"` 会让 FTS5 prepare 失败，异常被吞后表现为"搜不到"
-        val quoted = queries.search(wxid, "\"hello", friend, null, 10, false)
+        val quoted = queries.page(wxid, MessageQuery(session = friend, q = "\"hello", limit = 10))
         assertEquals(1, quoted.messages.size, "双引号应作为字面量")
 
         // `-`、`*` 在 FTS5 里是语法符号；转义后按字面量处理：
         // "hello-" 丢掉尾部标点仍命中；"hel*" 是字面量 hel，不构成前缀匹配
-        assertEquals(1, queries.search(wxid, "hello-", friend, null, 10, false).messages.size)
-        assertEquals(0, queries.search(wxid, "hel*", friend, null, 10, false).messages.size, "星号不应被当成前缀通配")
+        assertEquals(1, queries.page(wxid, MessageQuery(session = friend, q = "hello-", limit = 10)).messages.size)
+        assertEquals(0, queries.page(wxid, MessageQuery(session = friend, q = "hel*", limit = 10)).messages.size, "星号不应被当成前缀通配")
     }
 
     private fun md5(input: String): String {

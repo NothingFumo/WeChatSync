@@ -39,8 +39,32 @@ application {
     mainClass.set("com.wechatsync.server.ApplicationKt")
 }
 
+ val contractOutputDir = layout.projectDirectory.dir("web/src/lib/generated")
+
+val generateWebContract by tasks.registering(JavaExec::class) {
+    group = "contract"
+    description = "从 Kotlin serializer 生成前端 wire DTO 类型与 contract.json"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("com.wechatsync.server.ContractGeneratorKt")
+    args("--out", contractOutputDir.asFile.absolutePath)
+}
+
+val verifyWebContract by tasks.registering(JavaExec::class) {
+    group = "contract"
+    description = "校验前端合同产物与 Kotlin serializer 一致"
+    dependsOn(tasks.testClasses)
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("com.wechatsync.server.ContractGeneratorKt")
+    args("--out", contractOutputDir.asFile.absolutePath, "--check")
+}
+
 tasks.test {
     testLogging {
         showStandardStreams = true
     }
+}
+
+tasks.named("test") {
+    dependsOn(verifyWebContract)
 }

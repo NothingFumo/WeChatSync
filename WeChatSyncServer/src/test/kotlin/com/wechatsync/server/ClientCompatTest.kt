@@ -280,8 +280,8 @@ class ClientCompatTest {
         }
         assertEquals(HttpStatusCode.OK, msgResp.status, diag)
         val body = msgResp.bodyAsText()
-        assertTrue(body.contains("\"isRevoke\":true"), "撤回行应标记: $body")
-        assertTrue(body.contains("\"revokeOriginal\":null"), "默认原样模式不返回原文: $body")
+        assertTrue(body.contains("\"kind\":\"revoke\""), "撤回行应使用 revoke variant: $body")
+        assertTrue(!body.contains("\"revokeOriginal\""), "默认原样模式不返回原文: $body")
 
         val origResp = client.get("/api/web/wxid_c_web/messages?session=wxid_friend_abc&limit=10&revoke=original") {
             header("Cookie", cookie)

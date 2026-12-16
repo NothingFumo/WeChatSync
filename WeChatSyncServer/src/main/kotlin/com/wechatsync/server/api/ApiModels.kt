@@ -10,6 +10,17 @@ data class ErrorResponse(val error: String)
 @Serializable
 data class FileUploadResponse(val path: String, val size: Long, val sha256: String)
 
-/** 数据库变更接收响应 */
+/** 数据库变更接收响应：FTS 派生索引失败不阻塞主数据，但必须显式返回。 */
 @Serializable
-data class DatabaseChangeResponse(val applied: Int, val watermarks: Int)
+data class DatabaseIndexErrorDto(
+    val table: String,
+    val rowId: Long,
+    val message: String,
+)
+
+@Serializable
+data class DatabaseChangeResponse(
+    val applied: Int,
+    val watermarks: Int,
+    val indexErrors: List<DatabaseIndexErrorDto>,
+)

@@ -1,6 +1,7 @@
 package com.wechatsync.server.sync
 
 import com.wechatsync.server.api.DatabaseChangeResponse
+import com.wechatsync.server.api.DatabaseIndexErrorDto
 import com.wechatsync.server.api.ErrorResponse
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.db.ReplicaStore
@@ -68,7 +69,7 @@ fun Route.databaseSyncRoutes(
             return@post
         }
 
-        val applied = replicaStore.applyBatch(
+        val report = replicaStore.applyBatchReport(
             account,
             body.databaseRelativePath,
             body.schema,
@@ -85,10 +86,23 @@ fun Route.databaseSyncRoutes(
             )
         }
         log.info(
-            "数据库变更落库 account={} db={} rows={} applied={} watermarks={} hasMore={}",
-            account, body.databaseRelativePath, body.rows.size, applied, body.watermarks.size, body.hasMoreRows,
+            "数据库变更落库 account={} db={} rows={} applied={} watermarks={} hasMore={} indexErrors={}",
+            account, body.databaseRelativePath, body.rows.size, report.applied, body.watermarks.size, body.hasMoreRows,
+            report.indexErrors.size,
         )
-        call.respond(DatabaseChangeResponse(applied, body.watermarks.size))
+        if (report.indexErrors.isNotEmpty()) {
+            log.warn(
+                "数据库派生索引失败 account={} db={} failures={}",
+                account, body.databaseRelativePath, report.indexErrors.joinToString("; ") { "${it.table}#${it.rowId}: ${it.message}" },
+            )
+        }
+        call.respond(
+            DatabaseChangeResponse(
+                applied = report.applied,
+                watermarks = body.watermarks.size,
+                indexErrors = report.indexErrors.map { DatabaseIndexErrorDto(it.table, it.rowId, it.message) },
+            )
+        )
     }
 }
 

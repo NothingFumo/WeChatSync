@@ -58,6 +58,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val auth = AdminAuth(config)
     val layout = StorageLayout(config.dataDir)
     val replicaStore = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
+    replicaStore.recoverDirtyFts()
     val controlStore = ClientControlModule()
     java.nio.file.Files.createDirectories(layout.dataDir.resolve("deploy"))
     com.wechatsync.server.db.LegacyPlaintextCleaner.purge(layout)

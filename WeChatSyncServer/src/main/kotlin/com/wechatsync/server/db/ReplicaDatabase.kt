@@ -2,6 +2,15 @@ package com.wechatsync.server.db
 
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.Base64
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.put
 import org.slf4j.LoggerFactory
 
 /** 一行同步数据:表名 + SQLite rowid + 列值映射 */
@@ -9,6 +18,18 @@ data class SyncedRow(
     val tableName: String,
     val rowId: Long,
     val values: Map<String, Any?>,
+)
+
+/** 一条派生索引失败记录：主数据已提交，但 FTS 库需要重建/重试并留下可观测错误。 */
+data class IndexFailure(
+    val table: String,
+    val rowId: Long,
+    val message: String,
+)
+
+data class ApplyReport(
+    val applied: Int,
+    val indexErrors: List<IndexFailure> = emptyList(),
 )
 
 /**
@@ -32,19 +53,31 @@ class ReplicaDatabase private constructor(
      * 语义表 → 处理器注册表。客户端触发器产生的语义表（归档 / 朋友圈归档 / 墓碑）
      * 在这里一行一类；新增一类语义表不改 applyBatch。
      */
-    private val semanticHandlers: List<Pair<(String) -> Boolean, (SqlcipherDb, SyncedRow) -> Unit>> = listOf(
-        Pair({ name -> ReplicaSchema.isArchiveTable(name) }, { db, row -> handleArchiveRow(db, row) }),
-        Pair({ name -> name == ReplicaSchema.SNS_ARCHIVE_TABLE }, { db, row -> handleSnsArchiveRow(db, row) }),
-        Pair({ name -> name == ReplicaSchema.TOMBSTONE_TABLE }, { db, row -> handleTombstone(db, row) }),
-    )
+    private typealias RowHandler = (SqlcipherDb, SyncedRow, MutableList<IndexFailure>) -> Unit
+
+    private val semanticHandlers: List<Pair<(String) -> Boolean, RowHandler>> = buildList {
+        if (isFts) {
+            add(({ _: String -> true }) to ({ db: SqlcipherDb, row: SyncedRow, errors: MutableList<IndexFailure> ->
+                handleFtsRow(db, row, errors)
+            }))
+        }
+        add(({ name: String -> ReplicaSchema.isArchiveTable(name) }) to ({ db: SqlcipherDb, row: SyncedRow, _: MutableList<IndexFailure> ->
+            handleArchiveRow(db, row)
+        }))
+        add(({ name: String -> name == ReplicaSchema.SNS_ARCHIVE_TABLE }) to ({ db: SqlcipherDb, row: SyncedRow, _: MutableList<IndexFailure> ->
+            handleSnsArchiveRow(db, row)
+        }))
+        add(({ name: String -> name == ReplicaSchema.TOMBSTONE_TABLE }) to ({ db: SqlcipherDb, row: SyncedRow, _: MutableList<IndexFailure> ->
+            handleTombstone(db, row)
+        }))
+    }
 
     /**
-     * 应用一批变更,返回实际写入行数。整个批次一个事务。
-     * @param schemaSqls 微信原始 DDL(每次请求携带,幂等)
-     * @param rows 待写入行
+     * 应用一批变更，返回实际写入行数与 FTS 派生索引失败。
+     * 整个批次一个事务；FTS 失败不拖死主数据，但会写入 dirty 标记与重试队列。
      */
-    fun applyBatch(schemaSqls: List<String>, rows: List<SyncedRow>): Int {
-        if (rows.isEmpty() && schemaSqls.isEmpty()) return 0
+    fun applyBatchReport(schemaSqls: List<String>, rows: List<SyncedRow>): ApplyReport {
+        if (rows.isEmpty() && schemaSqls.isEmpty()) return ApplyReport(0)
         val lock = pathLocks.computeIfAbsent(dbPath.toString()) { Any() }
         return synchronized(lock) {
             SqlcipherDb.open(dbPath, keyHex, registerTokenizer = isFts).use { db ->
@@ -52,6 +85,7 @@ class ReplicaDatabase private constructor(
                 db.beginImmediate()
                 try {
                     ensureMetaTable(db)
+                    if (isFts) ensureFtsSupport(db)
                     for (sql in schemaSqls) {
                         try {
                             db.exec(sql)
@@ -62,22 +96,33 @@ class ReplicaDatabase private constructor(
                     ensureIndexes(db)
 
                     var applied = 0
+                    val errors = mutableListOf<IndexFailure>()
                     val seen = querySyncedKeys(db, rows.map { metaKey(it.tableName, it.rowId) })
                     for (row in rows) {
                         val key = metaKey(row.tableName, row.rowId)
-                        // 只有"writeRow 无法按键幂等"的行才需要 (表,rowid) 逐行去重：
-                        //  - 避免有主键的表被这条永久去重挡住（否则原地 UPDATE 一条也传不过来）；
-                        //  - 同时避免给百万级消息行各写一条 _sync_meta（表无修剪，会无限膨胀）。
                         val serverId = (row.values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
                         val idempotentByKey = serverId != null || businessKeyOf(row.values) != null
                         if (!idempotentByKey && !seen.add(key)) continue
-                        applyRow(db, row)
-                        // 消息行（带 server_id）靠 server_id upsert 幂等，不再逐行记 meta
+                        applyRow(db, row, errors)
                         if (!idempotentByKey) insertMeta(db, key)
                         applied++
                     }
+                    if (isFts) {
+                        val dirty = getMeta(db, FTS_DIRTY_KEY) == "1"
+                        if (errors.isNotEmpty()) {
+                            setMeta(db, FTS_DIRTY_KEY, "1")
+                        } else if (dirty) {
+                            retryPendingFts(db, errors)
+                            if (errors.isEmpty()) {
+                                deleteMeta(db, FTS_DIRTY_KEY)
+                                log.info("FTS dirty 重试完成: {}", dbPath.fileName)
+                            } else {
+                                setMeta(db, FTS_DIRTY_KEY, "1")
+                            }
+                        }
+                    }
                     db.commit()
-                    applied
+                    ApplyReport(applied, errors)
                 } catch (e: Exception) {
                     db.rollback()
                     throw e
@@ -86,10 +131,45 @@ class ReplicaDatabase private constructor(
         }
     }
 
-    /** 按表角色选择处理器：语义表走各自 handler，普通表走统一写路径。 */
-    private fun applyRow(db: SqlcipherDb, row: SyncedRow) {
+    /** 兼容原有调用：返回实际写入行数。 */
+    fun applyBatch(schemaSqls: List<String>, rows: List<SyncedRow>): Int =
+        applyBatchReport(schemaSqls, rows).applied
+
+    /** 启动恢复入口：若 FTS 库带有 dirty 标记，尝试重放待重建行并清理标记。 */
+    fun recoverDirtyFts(): List<IndexFailure> {
+        if (!isFts) return emptyList()
+        val lock = pathLocks.computeIfAbsent(dbPath.toString()) { Any() }
+        return synchronized(lock) {
+            SqlcipherDb.open(dbPath, keyHex, registerTokenizer = isFts).use { db ->
+                db.exec("PRAGMA journal_mode=WAL")
+                db.beginImmediate()
+                try {
+                    ensureMetaTable(db)
+                    ensureFtsSupport(db)
+                    val errors = mutableListOf<IndexFailure>()
+                    if (getMeta(db, FTS_DIRTY_KEY) == "1") {
+                        retryPendingFts(db, errors)
+                        if (errors.isEmpty()) {
+                            deleteMeta(db, FTS_DIRTY_KEY)
+                            log.info("启动时 FTS 重建完成: {}", dbPath.fileName)
+                        } else {
+                            setMeta(db, FTS_DIRTY_KEY, "1")
+                        }
+                    }
+                    db.commit()
+                    errors
+                } catch (e: Exception) {
+                    db.rollback()
+                    throw e
+                }
+            }
+        }
+    }
+
+    /** 按表角色选择处理器：FTS 库统一走 FTS handler，其他语义表走各自 handler。 */
+    private fun applyRow(db: SqlcipherDb, row: SyncedRow, errors: MutableList<IndexFailure>) {
         val handler = semanticHandlers.firstOrNull { (matches, _) -> matches(row.tableName) }?.second
-        if (handler != null) handler(db, row) else writeRow(db, row)
+        if (handler != null) handler(db, row, errors) else writeRow(db, row)
     }
 
     /**
@@ -152,13 +232,13 @@ class ReplicaDatabase private constructor(
      * 3. 都不命中 → 插入;客户端 local_id 已被别的 server_id 占用时改用 MAX+1。
      */
     private fun writeRow(db: SqlcipherDb, row: SyncedRow) {
+        upsertRow(db, row, preserveRowId = false, replace = false)
+    }
+
+    /** 通用 upsert；FTS 策略由 FTS handler 通过参数决定，writeRow 不再感知 isFts。 */
+    private fun upsertRow(db: SqlcipherDb, row: SyncedRow, preserveRowId: Boolean, replace: Boolean) {
         val values = row.values
         if (values.isEmpty()) return
-        if (isFts && ReplicaSchema.isContentShadowTable(row.tableName)) {
-            // _content 是 FTS5 内部影子表：只写虚拟表，由 FTS5 维护内容与索引
-            indexFtsRow(db, row)
-            return
-        }
         val table = quote(row.tableName)
         val hasLocalId = "local_id" in values
         val serverId = (values["server_id"] as? Number)?.toLong()?.takeIf { it != 0L }
@@ -210,30 +290,123 @@ class ReplicaDatabase private constructor(
         if (hasLocalId && localId != null) insertValues["local_id"] = localId
         val cols = insertValues.keys.toMutableList()
         val params = cols.map { insertValues[it] }.toMutableList()
-        if (isFts && !hasLocalId && row.rowId > 0) {
-            // FTS 库的普通表(name2id/_aux/range)以 rowid 关联，必须保留客户端 rowid
+        if (preserveRowId && !hasLocalId && row.rowId > 0) {
             cols.add(0, "rowid")
             params.add(0, row.rowId)
         }
         val placeholders = cols.joinToString(",") { "?" }
-        val verb = if (isFts) "INSERT OR REPLACE INTO" else "INSERT INTO"
+        val verb = if (replace) "INSERT OR REPLACE INTO" else "INSERT INTO"
         db.execute(
             "$verb $table (${cols.joinToString(",") { quote(it) }}) VALUES ($placeholders)",
             params,
         )
-        if (isFts && ReplicaSchema.isContentShadowTable(row.tableName)) {
-            indexFtsRow(db, row)
-        }
-        if (isFts && ReplicaSchema.isSessionDeleteInfoTable(row.tableName)) {
-            applyFtsDeletion(db, values)
-        }
     }
 
     /**
      * `_session_delete_info(session_id,start_local_id,end_local_id,db_time_stamp)`：
      * 微信删除会话内某区间的消息后，服务器同步删除对应 FTS 文档（虚拟表 + `_aux`，`_content` 由 FTS5 维护）。
      */
-    private fun applyFtsDeletion(db: SqlcipherDb, values: Map<String, Any?>) {
+    private fun ensureFtsSupport(db: SqlcipherDb) {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS _wcs_fts_retry (" +
+                "table_name TEXT NOT NULL, row_id INTEGER NOT NULL, payload TEXT NOT NULL, " +
+                "PRIMARY KEY(table_name, row_id))"
+        )
+    }
+
+    /** FTS 专属 handler：内容影子表写虚拟表，其余表保留客户端 rowid 并 INSERT OR REPLACE。 */
+    private fun handleFtsRow(
+        db: SqlcipherDb,
+        row: SyncedRow,
+        errors: MutableList<IndexFailure>,
+        recordRetry: Boolean = true,
+    ) {
+        fun fail(message: String) {
+            errors += IndexFailure(row.tableName, row.rowId, message)
+            if (recordRetry) {
+                runCatching { recordRetryRow(db, row) }
+                    .onFailure { log.warn("FTS 重试入队失败 {}: {}", row.tableName, it.message) }
+            }
+        }
+
+        if (ReplicaSchema.isContentShadowTable(row.tableName)) {
+            indexFtsRow(db, row)?.let { fail(it) }
+            return
+        }
+        try {
+            upsertRow(db, row, preserveRowId = true, replace = true)
+        } catch (e: Exception) {
+            fail("FTS 表写入失败: ${e.message ?: e.javaClass.simpleName}")
+            return
+        }
+        if (ReplicaSchema.isSessionDeleteInfoTable(row.tableName)) {
+            applyFtsDeletion(db, row.values) { fail(it) }
+        }
+    }
+
+    private fun recordRetryRow(db: SqlcipherDb, row: SyncedRow) {
+        ensureFtsSupport(db)
+        db.execute(
+            "INSERT OR REPLACE INTO _wcs_fts_retry(table_name, row_id, payload) VALUES (?, ?, ?)",
+            listOf(row.tableName, row.rowId, encodeValues(row.values)),
+        )
+    }
+
+    private fun retryPendingFts(db: SqlcipherDb, errors: MutableList<IndexFailure>) {
+        val pending = runCatching {
+            db.query("SELECT table_name, row_id, payload FROM _wcs_fts_retry ORDER BY table_name, row_id")
+        }.getOrElse { e ->
+            errors += IndexFailure("_wcs_fts_retry", 0, "读取重试队列失败: ${e.message}")
+            return
+        }
+        for (item in pending) {
+            val table = item["table_name"] as? String ?: continue
+            val rowId = (item["row_id"] as? Number)?.toLong() ?: continue
+            val payload = item["payload"] as? String ?: continue
+            val row = SyncedRow(table, rowId, decodeValues(payload))
+            val before = errors.size
+            handleFtsRow(db, row, errors, recordRetry = false)
+            if (errors.size == before) {
+                db.execute(
+                    "DELETE FROM _wcs_fts_retry WHERE table_name = ? AND row_id = ?",
+                    listOf(table, rowId),
+                )
+            }
+        }
+    }
+
+    private fun encodeValues(values: Map<String, Any?>): String = buildJsonObject {
+        for ((key, value) in values) {
+            when (value) {
+                null -> put(key, JsonNull)
+                is ByteArray -> put(key, kotlinx.serialization.json.JsonPrimitive(Base64.getEncoder().encodeToString(value)))
+                is Number -> put(key, kotlinx.serialization.json.JsonPrimitive(value))
+                is Boolean -> put(key, kotlinx.serialization.json.JsonPrimitive(value))
+                else -> put(key, kotlinx.serialization.json.JsonPrimitive(value.toString()))
+            }
+        }
+    }.toString()
+
+    private fun decodeValues(payload: String): Map<String, Any?> {
+        val obj = runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return emptyMap()
+        return obj.mapValues { (_, element) ->
+            if (element is JsonNull) null else {
+                val primitive = element.jsonPrimitive
+                when {
+                    primitive.isString -> primitive.content
+                    primitive.booleanOrNull != null -> primitive.booleanOrNull
+                    primitive.longOrNull != null -> primitive.longOrNull
+                    else -> primitive.content
+                }
+            }
+        }
+    }
+
+    /**
+     * `_session_delete_info(session_id,start_local_id,end_local_id,db_time_stamp)`：
+     * 微信删除会话内某区间的消息后，服务器同步删除对应 FTS 文档（虚拟表 + `_aux`）。
+     */
+    private fun applyFtsDeletion(db: SqlcipherDb, values: Map<String, Any?>, onFailure: (String) -> Unit) {
         val sessionId = (values["session_id"] as? Number)?.toLong() ?: return
         val start = (values["start_local_id"] as? Number)?.toLong() ?: return
         val end = (values["end_local_id"] as? Number)?.toLong() ?: return
@@ -246,13 +419,16 @@ class ReplicaDatabase private constructor(
                     "SELECT rowid AS rid FROM ${quote(aux)} WHERE session_id = ? AND message_local_id BETWEEN ? AND ?",
                     listOf(sessionId, start, end),
                 ).mapNotNull { (it["rid"] as? Number)?.toLong() }
-            }.getOrDefault(emptyList())
+            }.getOrElse { e ->
+                onFailure("FTS 删除定位失败 $fts: ${e.message}")
+                emptyList()
+            }
             if (ids.isEmpty()) continue
             val placeholders = ids.joinToString(",") { "?" }
             runCatching {
                 db.execute("DELETE FROM ${quote(fts)} WHERE rowid IN ($placeholders)", ids)
                 db.execute("DELETE FROM ${quote(aux)} WHERE rowid IN ($placeholders)", ids)
-            }.onFailure { e -> log.warn("FTS 删除失败 {}: {}", fts, e.message) }
+            }.onFailure { e -> onFailure("FTS 删除失败 $fts: ${e.message}") }
         }
     }
 
@@ -261,28 +437,29 @@ class ReplicaDatabase private constructor(
             db.queryOne("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name = ?", listOf(table)) != null
         }.getOrDefault(false)
 
-    /** 内容行 → 插入 FTS5 虚拟表（FTS5 自动维护 _content/_data/_idx 影子表）。 */
-    private fun indexFtsRow(db: SqlcipherDb, row: SyncedRow) {
+    /** 内容行 → 插入 FTS5 虚拟表；返回错误信息供上层记录与重试。 */
+    private fun indexFtsRow(db: SqlcipherDb, row: SyncedRow): String? {
         val ftsTable = row.tableName.removeSuffix("_content")
-        if (ftsTable == row.tableName) return
+        if (ftsTable == row.tableName) return "FTS 内容表缺少 _content 后缀"
         val columns = runCatching {
             db.query("PRAGMA table_info(${quote(ftsTable)})").mapNotNull { it["name"] as? String }
-        }.getOrDefault(emptyList())
-        if (columns.isEmpty()) return
+        }.getOrElse { e -> return "读取 FTS 虚拟表列失败: ${e.message}" }
+        if (columns.isEmpty()) return "FTS 虚拟表不存在或缺少列: $ftsTable"
         val values = columns.mapIndexed { index, _ ->
             val raw = row.values["c$index"] ?: return@mapIndexed null
             if (raw is ByteArray) raw.toString(Charsets.UTF_8) else raw
         }
-        if (values.firstOrNull() == null) return
+        if (values.firstOrNull() == null) return "FTS 内容行缺少 c0 列"
         val colList = columns.joinToString(",") { quote(it) }
         val placeholders = columns.joinToString(",") { "?" }
-        runCatching {
+        return runCatching {
             db.execute("DELETE FROM ${quote(ftsTable)} WHERE rowid = ?", listOf(row.rowId))
             db.execute(
                 "INSERT INTO ${quote(ftsTable)}(rowid, $colList) VALUES(?, $placeholders)",
                 listOf(row.rowId) + values,
             )
-        }.onFailure { e -> log.warn("FTS 索引写入失败 {}: {}", ftsTable, e.message) }
+            null
+        }.getOrElse { e -> "FTS 索引写入失败 $ftsTable: ${e.message}" }
     }
 
     /** 归档行:先保留归档行,再对主表执行幂等删除。 */
@@ -335,6 +512,19 @@ class ReplicaDatabase private constructor(
         )
     }
 
+    private fun getMeta(db: SqlcipherDb, key: String): String? =
+        runCatching {
+            db.queryOne("SELECT value FROM _sync_meta WHERE key = ?", listOf(key))?.get("value") as? String
+        }.getOrNull()
+
+    private fun setMeta(db: SqlcipherDb, key: String, value: String) {
+        db.execute("INSERT OR REPLACE INTO _sync_meta (key, value) VALUES (?, ?)", listOf(key, value))
+    }
+
+    private fun deleteMeta(db: SqlcipherDb, key: String) {
+        db.execute("DELETE FROM _sync_meta WHERE key = ?", listOf(key))
+    }
+
     private fun quote(identifier: String): String =
         "\"" + identifier.replace("\"", "\"\"") + "\""
 
@@ -357,6 +547,7 @@ class ReplicaDatabase private constructor(
     private fun metaKey(table: String, rowId: Long) = "row:$table:$rowId"
 
     companion object {
+        private const val FTS_DIRTY_KEY = "fts:dirty"
         private val pathLocks = ConcurrentHashMap<String, Any>()
 
         /** isFts 由调用方（ReplicaStore）按库角色显式传入，写入端不再从路径猜。 */

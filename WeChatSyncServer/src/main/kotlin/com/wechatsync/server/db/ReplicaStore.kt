@@ -72,10 +72,37 @@ class ReplicaStore(
     }
 
     /** 返回实际写入行数；路径非法或缺少 dbKey 返回 null。 */
-    fun applyBatch(wxid: String, dbRelativePath: String, schema: List<String>, rows: List<SyncedRow>): Int? {
+    fun applyBatch(wxid: String, dbRelativePath: String, schema: List<String>, rows: List<SyncedRow>): Int? =
+        applyBatchReport(wxid, dbRelativePath, schema, rows)?.applied
+
+    /** 同步写入并返回派生索引失败报告；路径非法或缺少 dbKey 返回 null。 */
+    fun applyBatchReport(
+        wxid: String,
+        dbRelativePath: String,
+        schema: List<String>,
+        rows: List<SyncedRow>,
+    ): ApplyReport? {
         val path = layout.resolveDbTarget(wxid, dbRelativePath) ?: return null
         val key = keyProvider(wxid) ?: return null
-        return ReplicaDatabase.open(path, key, isFts = ReplicaSchema.isFtsDb(path)).applyBatch(schema, rows)
+        return ReplicaDatabase.open(path, key, isFts = ReplicaSchema.isFtsDb(path)).applyBatchReport(schema, rows)
+    }
+
+    /** 启动时扫描带 dirty 标记的 FTS 库并尝试重建；失败只记录，不阻止服务启动。 */
+    fun recoverDirtyFts() {
+        val dir = layout.accountsDir
+        if (!Files.isDirectory(dir)) return
+        runCatching {
+            Files.list(dir).use { accounts ->
+                accounts.filter { Files.isDirectory(it) }.toList().forEach { accountDir ->
+                    val wxid = accountDir.fileName.toString()
+                    val path = layout.resolveDbTarget(wxid, "db_storage/message/message_fts.db") ?: return@forEach
+                    if (!Files.isRegularFile(path)) return@forEach
+                    val key = keyProvider(wxid) ?: return@forEach
+                    runCatching { ReplicaDatabase.open(path, key, isFts = true).recoverDirtyFts() }
+                        .onFailure { e -> log.warn("启动恢复 FTS 失败 {}: {}", wxid, e.message) }
+                }
+            }
+        }.onFailure { e -> log.warn("扫描 FTS 恢复库失败: {}", e.message) }
     }
 
     fun listMessageDbs(wxid: String): List<Path> {

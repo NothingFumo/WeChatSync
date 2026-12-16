@@ -64,6 +64,7 @@
     <Compile Include="AppServices.cs" />
     <Compile Include="FileMirrorService.cs" />
     <Compile Include="FileSyncPlanner.cs" />
+    <Compile Include="HidePolicy.cs" />
     <Compile Include="KeyChain\KeyStore.cs" />
     <Compile Include="KeyChain\KeySyncService.cs" />
     <Compile Include="KeyChain\OfflineMediaKeyDeriver.cs" />

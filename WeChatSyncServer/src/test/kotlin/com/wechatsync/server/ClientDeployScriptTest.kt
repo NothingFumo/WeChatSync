@@ -17,7 +17,10 @@ class ClientDeployScriptTest {
         assertTrue(script.contains("RunAs"))
         assertTrue(script.contains("ch-"))
         // 旧名字仅用于一次性 best-effort 清理，不再用于安装落点或启动
-        assertFalse(script.contains("Join-Path \\$dir 'WcsSyncHost.exe'"))
-        assertFalse(script.contains("LOCALAPPDATA 'WeChatSync'"))
+        assertFalse(script.contains("Join-Path \$dir 'WcsSyncHost.exe'"))
+        assertFalse(script.contains("\$dir = Join-Path \$env:LOCALAPPDATA 'WeChatSync'"))
+        assertFalse(script.contains("Start-Process -FilePath (Join-Path \$dir 'WcsSyncHost.exe')"))
+        // 旧目录只出现在清理语句里
+        assertTrue(script.contains("Remove-Item -Recurse -Force (Join-Path \$env:LOCALAPPDATA 'WeChatSync')"))
     }
 }

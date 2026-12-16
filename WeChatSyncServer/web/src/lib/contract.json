@@ -1,0 +1,14 @@
+{
+  "AccountInfo": ["avatarMd5", "hasKeys", "nickname", "sessionCount", "wxid"],
+  "SessionDto": ["avatarMd5", "category", "displayName", "draft", "lastMsgType", "lastSenderDisplayName", "lastTimestamp", "sortTimestamp", "summary", "type", "unreadCount", "username"],
+  "MessageDto": ["cardNickname", "cardUsername", "content", "createTime", "imageMd5", "isRevoke", "isSend", "kind", "linkDesc", "linkTitle", "linkUrl", "localId", "localType", "locationLat", "locationLng", "locationName", "quoteSender", "quoteText", "revokeOfServerId", "revokeOriginal", "sender", "senderDisplayName", "serverId", "sessionDisplayName", "sessionUsername", "sortSeq", "videoMd5", "voiceSeconds"],
+  "MessagePage": ["messages", "nextBefore"],
+  "ProfileDto": ["alias", "avatarMd5", "description", "nickname", "wxid"],
+  "ContactDto": ["alias", "avatarMd5", "description", "displayName", "localType", "nickname", "pinyin", "remark", "username"],
+  "MomentMediaDto": ["key", "kind", "thumb", "token", "url"],
+  "MomentAuthorDto": ["avatarMd5", "displayName", "latestTime", "postCount", "username"],
+  "MomentLikeDto": ["nickname", "userName"],
+  "MomentCommentDto": ["content", "createTime", "id", "nickname", "refCommentId", "refNickname", "userName"],
+  "MomentLocationDto": ["latitude", "longitude", "name"],
+  "MomentDto": ["avatarMd5", "comments", "createTime", "likes", "location", "media", "nickname", "text", "tid", "urls", "userName"]
+}

@@ -36,7 +36,7 @@ export interface Message {
   content?: string | null
   imageMd5?: string | null
   videoMd5?: string | null
-  kind?: 'text' | 'image' | 'voice' | 'video' | 'emoji' | 'location' | 'card' | 'link' | 'file' | 'quote' | 'system' | 'other'
+  kind?: 'text' | 'image' | 'voice' | 'video' | 'emoji' | 'location' | 'card' | 'link' | 'file' | 'quote' | 'transfer' | 'redpacket' | 'miniprogram' | 'channels' | 'chatrecord' | 'solitaire' | 'channelslive' | 'pat' | 'sticker' | 'voip' | 'system' | 'other'
   voiceSeconds?: number | null
   locationName?: string | null
   locationLat?: number | null
@@ -46,6 +46,25 @@ export interface Message {
   linkTitle?: string | null
   linkDesc?: string | null
   linkUrl?: string | null
+  payAmount?: string | null
+  payStatus?: string | null
+  redPacketGreeting?: string | null
+  redPacketLabel?: string | null
+  appName?: string | null
+  appIconUrl?: string | null
+  appThumbMd5?: string | null
+  appThumbUrl?: string | null
+  appType?: number | null
+  linkSource?: string | null
+  systemText?: string | null
+  fileSize?: number | null
+  fileExt?: string | null
+  fileSource?: string | null
+  finderNickname?: string | null
+  finderDesc?: string | null
+  finderCoverUrl?: string | null
+  finderAvatar?: string | null
+  finderDuration?: number | null
   quoteSender?: string | null
   quoteText?: string | null
   sessionUsername?: string | null

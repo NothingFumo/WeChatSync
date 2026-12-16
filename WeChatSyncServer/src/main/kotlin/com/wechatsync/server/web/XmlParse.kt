@@ -43,15 +43,40 @@ object XmlParse {
             xml.contains("<replacemsg>", ignoreCase = true) ||
             xml.contains("撤回了一条消息")
 
+    /** 去掉 CDATA 包装并解码基础 XML 实体（微信 appmsg 的 `<des>` 常用 `&#x0A;`/`&#x20;`）。 */
+    fun plain(raw: String?): String? {
+        if (raw == null) return null
+        var body = raw.trim()
+        if (body.startsWith("<![CDATA[") && body.endsWith("]]>")) {
+            body = body.substring(9, body.length - 3).trim()
+        }
+        body = Regex("""&#x([0-9a-fA-F]+);""").replace(body) { m ->
+            val cp = m.groupValues[1].toIntOrNull(16)
+            if (cp != null && cp in 0..0x10FFFF) String(Character.toChars(cp)) else m.value
+        }
+        body = Regex("""&#(\d+);""").replace(body) { m ->
+            val cp = m.groupValues[1].toIntOrNull()
+            if (cp != null && cp in 0..0x10FFFF) String(Character.toChars(cp)) else m.value
+        }
+        body = body
+            .replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'")
+            .replace("&amp;", "&")
+        return body.takeIf { it.isNotEmpty() }
+    }
+
+    /** 取 tag 的纯文本：兼容 CDATA 包装与 XML 实体。 */
+    fun text(xml: String, tag: String): String? = plain(value(xml, tag))
+
     /** 链接/卡片消息(local_type 49):标题与描述 */
     fun linkTitle(xml: String): String? {
-        value(xml, "title")?.let { return it }
+        text(xml, "title")?.let { return it }
         return attribute(xml, "appmsg", "title")
     }
 
     fun linkDescription(xml: String): String? {
-        value(xml, "des")?.let { return it }
-        return value(xml, "description")
+        text(xml, "des")?.let { return it }
+        return text(xml, "description")
     }
 
     /** 朋友圈 XML:文本内容 */
@@ -257,8 +282,202 @@ object XmlParse {
         return MessageCard(nickname?.takeIf { it.isNotBlank() }, username?.takeIf { it.isNotBlank() })
     }
 
-    /** 应用消息子类型（`<appmsg><type>..</type>`）：5=链接、6=文件、42=名片、57=引用。 */
-    fun appType(xml: String): Int? = value(xml, "type")?.toIntOrNull()
+    /** 应用消息子类型（`<appmsg><type>..</type>`）：5=链接、6=文件、19=聊天记录、33/36=小程序、42=名片、51=视频号、57=引用、2000=转账、2001=红包。 */
+    fun appType(xml: String): Int? {
+        // 小程序 `<weappinfo>` 里有自己的 `<type>2</type>`，且会出现在 appmsg 的 type 之前
+        val cleaned = xml
+            .replace(Regex("""<weappinfo>[\s\S]*?</weappinfo>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<refermsg>[\s\S]*?</refermsg>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<recorditem>[\s\S]*?</recorditem>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<appattach>[\s\S]*?</appattach>""", RegexOption.IGNORE_CASE), "")
+        return text(cleaned, "type")?.toIntOrNull()
+    }
+
+    /** 转账（type 49 / appmsg type 2000）：`<wcpayinfo>` 里的金额与状态。 */
+    data class TransferInfo(val amount: String?, val status: String?, val memo: String?)
+
+    fun transferInfo(xml: String): TransferInfo {
+        val body = value(xml, "wcpayinfo") ?: ""
+        val amount = text(body, "feedesc") ?: text(xml, "feedesc")
+        val subtype = text(body, "paysubtype") ?: text(xml, "paysubtype")
+        val status = when (subtype) {
+            "1" -> "待收款"
+            "3" -> "已收款"
+            "4" -> "已退还"
+            else -> null
+        }
+        return TransferInfo(amount, status, text(body, "pay_memo") ?: text(xml, "pay_memo"))
+    }
+
+    /** 红包（type 49 / appmsg type 2001）：问候语与场景标签。 */
+    data class RedPacketInfo(val greeting: String?, val label: String?)
+
+    fun redPacketInfo(xml: String): RedPacketInfo {
+        val body = value(xml, "wcpayinfo") ?: ""
+        val greeting = text(body, "receivertitle")
+            ?: text(body, "sendertitle")
+            ?: text(body, "title")?.takeIf { it != "微信红包" }
+            ?: "恭喜发财，大吉大利"
+        return RedPacketInfo(greeting, text(body, "scenetext") ?: "微信红包")
+    }
+
+    /** 小程序（type 33/36）：标题、来源名、图标，以及 `<appattach>` 的封面缩略图引用。 */
+    data class MiniProgramInfo(
+        val title: String?,
+        val appName: String?,
+        val iconUrl: String?,
+        val thumbMd5: String?,
+        val thumbUrl: String?,
+    )
+
+    fun miniProgramInfo(xml: String): MiniProgramInfo {
+        val attach = value(xml, "appattach") ?: ""
+        val thumbUrl = text(xml, "thumburl")?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        return MiniProgramInfo(
+            title = text(xml, "title"),
+            appName = text(xml, "sourcedisplayname") ?: text(xml, "appname") ?: text(xml, "displayname"),
+            iconUrl = text(xml, "weappiconurl"),
+            thumbMd5 = text(attach, "cdnthumbmd5") ?: text(xml, "cdnthumbmd5"),
+            thumbUrl = thumbUrl,
+        )
+    }
+
+    /** 文件（type 6）：文件名、大小、扩展名与发送端来源（如“微信电脑版”）。 */
+    data class FileInfo(val title: String?, val size: Long?, val ext: String?, val source: String?)
+
+    fun fileInfo(xml: String): FileInfo {
+        val attach = value(xml, "appattach") ?: ""
+        val title = text(xml, "title")
+        val ext = text(attach, "fileext")?.lowercase()
+            ?: title?.substringAfterLast('.', "")?.lowercase()?.takeIf { it.isNotEmpty() && it.length <= 8 }
+        val source = value(xml, "appinfo")?.let { text(it, "appname") }?.takeIf { it.isNotBlank() }
+        return FileInfo(title, text(attach, "totallen")?.toLongOrNull(), ext, source)
+    }
+
+    /** appmsg 内部缩略图：优先 `appattach/cdnthumbmd5` 本地缓存，`thumburl` 为 http(s) 时可直接作为图片 URL。 */
+    data class AppThumb(val md5: String?, val url: String?)
+
+    fun appThumb(xml: String): AppThumb {
+        val attach = value(xml, "appattach") ?: ""
+        val urlCandidate = text(xml, "thumburl") ?: text(attach, "cdnthumburl")
+        val url = urlCandidate?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val md5 = text(attach, "cdnthumbmd5") ?: text(xml, "cdnthumbmd5")
+        return AppThumb(md5, url)
+    }
+
+    /** 链接/视频链接/文字卡片（appmsg type 1/4/5 等）：标题、摘要、URL、子类型、缩略图与来源。 */
+    data class LinkInfo(
+        val title: String?,
+        val desc: String?,
+        val url: String?,
+        val appType: Int?,
+        val thumbMd5: String?,
+        val thumbUrl: String?,
+        val source: String?,
+    )
+
+    fun linkInfo(xml: String): LinkInfo {
+        val thumb = appThumb(xml)
+        val source = text(xml, "sourcedisplayname")?.takeIf { it.isNotBlank() }
+            ?: value(xml, "appinfo")?.let { text(it, "appname") }?.takeIf { it.isNotBlank() }
+        return LinkInfo(
+            title = text(xml, "title"),
+            desc = text(xml, "des") ?: text(xml, "description"),
+            url = text(xml, "url"),
+            appType = appType(xml),
+            thumbMd5 = thumb.md5,
+            thumbUrl = thumb.url,
+            source = source,
+        )
+    }
+
+    /** 视频号直播/商品分享（appmsg type 50）：`<findernamecard>` 的昵称与头像。 */
+    data class ChannelsLiveInfo(val nickname: String?, val avatar: String?)
+
+    fun channelsLiveInfo(xml: String): ChannelsLiveInfo {
+        val card = value(xml, "findernamecard") ?: xml
+        return ChannelsLiveInfo(nickname = text(card, "nickname"), avatar = text(card, "avatar"))
+    }
+
+    /**
+     * 系统提示文本：处理 `replacemsg`、`sysmsgtemplate` 占位符、撤回、群置顶、VOIP 气泡等。
+     * 不直接暴露 XML；`mmchatroomtopmsg` 等内部状态返回空字符串。
+     */
+    fun systemText(xml: String): String {
+        val raw = xml.trim()
+        if (raw.isEmpty()) return ""
+        if (!raw.startsWith("<")) return plain(raw) ?: ""
+        value(raw, "replacemsg")?.let(::plain)?.let { if (it.isNotBlank()) return it }
+        when (attribute(raw, "sysmsg", "type")?.lowercase()) {
+            "mmchatroomtopmsg" -> return ""
+            "revokemsg" -> {
+                val body = value(raw, "revokemsg") ?: raw
+                text(body, "content")?.let { return it }
+            }
+        }
+        val tmplBody = value(raw, "sysmsgtemplate") ?: raw
+        val contentTemplate = value(tmplBody, "content_template") ?: tmplBody
+        val template = text(contentTemplate, "template") ?: text(contentTemplate, "plain")
+        if (template != null) {
+            val links = value(tmplBody, "link_list") ?: ""
+            val names = HashMap<String, String>()
+            Regex("""<link\b[^>]*\bname="([^"]+)"[^>]*>([\s\S]*?)</link>""", RegexOption.IGNORE_CASE)
+                .findAll(links).forEach { match ->
+                    val key = match.groupValues[1]
+                    val body = match.groupValues[2]
+                    val members = value(body, "memberlist") ?: body
+                    val member = Regex("""<member>([\s\S]*?)</member>""", RegexOption.IGNORE_CASE)
+                        .find(members)?.groupValues?.get(1)
+                    val label = member?.let { text(it, "nickname") ?: text(it, "title") }
+                        ?: text(body, "nickname") ?: text(body, "title")
+                    if (!label.isNullOrBlank()) names[key] = label
+                }
+            val rendered = Regex("""\$([^$]+)\$""").replace(template) { m -> names[m.groupValues[1]] ?: m.value }
+            return rendered.trim()
+        }
+        value(raw, "VoIPBubbleMsg")?.let { body -> text(body, "msg")?.let { return it } }
+        text(raw, "msg")?.let { if (!it.startsWith("<")) return it }
+        return ""
+    }
+
+    /** 视频号（type 49 / appmsg type 51）：`<finderFeed>` 的封面、作者与描述。 */
+    data class ChannelsInfo(
+        val nickname: String?,
+        val desc: String?,
+        val coverUrl: String?,
+        val avatar: String?,
+        val duration: Int?,
+    )
+
+    fun channelsInfo(xml: String): ChannelsInfo {
+        val feed = value(xml, "finderFeed") ?: xml
+        val cover = Regex("""<coverUrl>([\s\S]*?)</coverUrl>""", RegexOption.IGNORE_CASE)
+            .find(feed)?.groupValues?.get(1)?.let(::plain)
+            ?: text(feed, "thumbUrl")
+        val duration = text(feed, "videoPlayDuration")?.toDoubleOrNull()?.toInt()
+            ?: text(feed, "duration")?.toDoubleOrNull()?.toInt()
+        return ChannelsInfo(
+            nickname = text(feed, "nickname") ?: text(feed, "nickName"),
+            desc = text(feed, "desc"),
+            coverUrl = cover,
+            avatar = text(feed, "avatar"),
+            duration = duration,
+        )
+    }
+
+    /** 聊天记录卡片（type 19）：标题、预览文本、记录条数。 */
+    data class ChatRecordInfo(val title: String?, val desc: String?, val count: Int?)
+
+    fun chatRecordInfo(xml: String): ChatRecordInfo {
+        val title = text(xml, "title") ?: "聊天记录"
+        val record = plain(value(xml, "recorditem"))
+        var desc = text(xml, "des")
+        if (desc.isNullOrBlank() && record != null) desc = value(record, "info")?.let(::plain)
+        val count = record?.let { Regex("""<dataitem\b""", RegexOption.IGNORE_CASE).findAll(it).count() }?.takeIf { it > 0 }
+            ?: Regex("""<datalist[^>]*\bcount\s*=\s*["'](\d+)["']""", RegexOption.IGNORE_CASE)
+                .find(record ?: "")?.groupValues?.get(1)?.toIntOrNull()
+        return ChatRecordInfo(title, desc, count)
+    }
 
     private fun attributeValue(attrs: String, name: String): String? =
         Regex("""\b$name\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)

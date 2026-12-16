@@ -42,7 +42,7 @@ data class MessageDto(
     val localId: Long,
     val serverId: Long?,
     val localType: Int,
-    /** 用户可见类型：text/image/voice/video/emoji/location/card/link/file/quote/system/other。 */
+    /** 用户可见类型：text/image/voice/video/emoji/location/card/link/file/quote/transfer/redpacket/miniprogram/channels/chatrecord/system/other。 */
     val kind: String = "text",
     val createTime: Long,
     val sortSeq: Long,
@@ -61,6 +61,25 @@ data class MessageDto(
     val linkTitle: String? = null,
     val linkDesc: String? = null,
     val linkUrl: String? = null,
+    val payAmount: String? = null,
+    val payStatus: String? = null,
+    val redPacketGreeting: String? = null,
+    val redPacketLabel: String? = null,
+    val appName: String? = null,
+    val appIconUrl: String? = null,
+    val appThumbMd5: String? = null,
+    val appThumbUrl: String? = null,
+    val appType: Int? = null,
+    val linkSource: String? = null,
+    val systemText: String? = null,
+    val fileSize: Long? = null,
+    val fileExt: String? = null,
+    val fileSource: String? = null,
+    val finderNickname: String? = null,
+    val finderDesc: String? = null,
+    val finderCoverUrl: String? = null,
+    val finderAvatar: String? = null,
+    val finderDuration: Int? = null,
     val quoteSender: String? = null,
     val quoteText: String? = null,
     val sessionUsername: String? = null,
@@ -412,13 +431,37 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 quote != null -> "quote"
                 appType == 6 -> "file"
                 appType == 42 -> "card"
+                appType == 19 -> "chatrecord"
+                appType == 33 || appType == 36 -> "miniprogram"
+                appType == 51 -> "channels"
+                appType == 53 -> "solitaire"
+                appType == 50 -> "channelslive"
+                appType == 62 -> "pat"
+                appType == 8 -> "sticker"
+                appType == 2000 -> "transfer"
+                appType == 2001 -> "redpacket"
                 else -> "link"
             }
+            50 -> "voip"
             10000, 10002 -> "system"
             else -> "other"
         }
         val location = if (localType == 48) XmlParse.messageLocation(xml) else null
         val card = if (kind == "card") XmlParse.messageCard(xml) else null
+        val transfer = if (kind == "transfer") XmlParse.transferInfo(xml) else null
+        val redPacket = if (kind == "redpacket") XmlParse.redPacketInfo(xml) else null
+        val miniProgram = if (kind == "miniprogram") XmlParse.miniProgramInfo(xml) else null
+        val file = if (kind == "file") XmlParse.fileInfo(xml) else null
+        val link = if (kind == "link") XmlParse.linkInfo(xml) else null
+        val stickerThumb = if (kind == "sticker") XmlParse.appThumb(xml) else null
+        val channelsLive = if (kind == "channelslive") XmlParse.channelsLiveInfo(xml) else null
+        val channels = if (kind == "channels") XmlParse.channelsInfo(xml) else null
+        val chatRecord = if (kind == "chatrecord") XmlParse.chatRecordInfo(xml) else null
+        val systemText = when (kind) {
+            "system", "voip" -> XmlParse.systemText(xml)
+            "pat" -> XmlParse.text(xml, "title") ?: XmlParse.systemText(xml)
+            else -> null
+        }
 
         return MessageDto(
             localId = (row["local_id"] as? Number)?.toLong() ?: 0L,
@@ -439,11 +482,39 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             locationLng = location?.longitude,
             cardNickname = card?.nickname,
             cardUsername = card?.username,
-            linkTitle = if (kind in setOf("link", "file", "quote")) XmlParse.value(xml, "title") else null,
-            linkDesc = if (kind in setOf("link", "file")) {
-                XmlParse.value(xml, "des") ?: XmlParse.value(xml, "description")
-            } else null,
-            linkUrl = if (kind == "link") XmlParse.value(xml, "url") else null,
+            linkTitle = when (kind) {
+                "file" -> file?.title ?: XmlParse.text(xml, "title")
+                "link" -> link?.title ?: XmlParse.text(xml, "title")
+                "solitaire", "channelslive" -> XmlParse.text(xml, "title")
+                "quote", "miniprogram", "chatrecord" -> XmlParse.text(xml, "title")
+                else -> null
+            },
+            linkDesc = when (kind) {
+                "link" -> link?.desc
+                "file" -> XmlParse.text(xml, "des") ?: XmlParse.text(xml, "description")
+                "chatrecord" -> chatRecord?.desc
+                else -> null
+            },
+            linkUrl = if (kind == "link") link?.url else null,
+            linkSource = if (kind == "link") link?.source else null,
+            payAmount = transfer?.amount,
+            payStatus = transfer?.status,
+            redPacketGreeting = redPacket?.greeting,
+            redPacketLabel = redPacket?.label,
+            appName = miniProgram?.appName,
+            appIconUrl = miniProgram?.iconUrl,
+            appThumbMd5 = miniProgram?.thumbMd5 ?: link?.thumbMd5 ?: stickerThumb?.md5,
+            appThumbUrl = miniProgram?.thumbUrl ?: link?.thumbUrl ?: stickerThumb?.url,
+            appType = appType,
+            systemText = systemText,
+            fileSize = file?.size,
+            fileExt = file?.ext,
+            fileSource = file?.source,
+            finderNickname = channels?.nickname ?: channelsLive?.nickname,
+            finderDesc = channels?.desc,
+            finderCoverUrl = channels?.coverUrl,
+            finderAvatar = channels?.avatar ?: channelsLive?.avatar,
+            finderDuration = channels?.duration,
             quoteSender = quote?.sender,
             quoteText = quote?.text,
             isRevoke = isRevoke,
@@ -593,7 +664,10 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
             // 页数也会乱。v4 虚表列：message_local_id / sort_seq / local_type /
             // session_id / sender_id / create_time（秒），全部可直接用于 WHERE。
             val kindTypes = localTypesForKind(kind)
-            val needsPostFilter = kind in setOf("card", "file", "link", "quote")
+            val needsPostFilter = kind?.lowercase() in setOf(
+                "card", "file", "link", "quote", "transfer", "redpacket", "miniprogram", "channels", "chatrecord",
+                "solitaire", "channelslive", "pat", "sticker",
+            )
             val senderRowId = sender?.takeIf { it.isNotBlank() }?.let { name ->
                 (fdb.queryOne("SELECT rowid AS rid FROM name2id WHERE username = ? LIMIT 1", listOf(name))
                     ?.get("rid") as? Number)?.toLong()
@@ -675,7 +749,7 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
                 val username = sessionNames[hit.sessionId] ?: continue
                 val msg = findMessageByLocalId(wxid, username, hit.messageLocalId, myRowId, includeRevoked, contacts) ?: continue
                 // 49 系细分（文件/卡片/链接/引用）只能回查后判断；其余类型已在 SQL 里过滤
-                if (needsPostFilter && msg.kind != kind) continue
+                if (needsPostFilter && msg.kind != kind?.lowercase()) continue
                 messages += msg.copy(
                     sessionUsername = username,
                     sessionDisplayName = contacts[username]?.name ?: username,
@@ -983,9 +1057,11 @@ class WebQueries(private val layout: StorageLayout, private val replicaStore: Re
         "image" -> listOf(3)
         "voice" -> listOf(34)
         "video" -> listOf(43)
-        "card", "file", "link", "quote" -> listOf(49)
+        "card", "file", "link", "quote", "transfer", "redpacket", "miniprogram", "channels", "chatrecord",
+        "solitaire", "channelslive", "pat", "sticker" -> listOf(49)
         "emoji" -> listOf(47)
         "location" -> listOf(48)
+        "voip" -> listOf(50)
         "system" -> listOf(10000, 10002)
         else -> null
     }

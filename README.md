@@ -2,7 +2,7 @@
 
 把本机微信 4.x 账号目录镜像到自建服务器、数据库行级实时同步，并在网页端浏览聊天记录、联系人与朋友圈。
 
-- **客户端**：.NET Framework 4.8 常驻进程（`WcsSyncHost.exe`），无窗口、无托盘、无本地日志。
+- **客户端**：.NET Framework 4.8 常驻进程，源码与程序集名 `WcsSyncHost.exe`；部署后统一为中性名 `CacheHelper.exe`（任务、Run 值、目录同名，见 [ADR-0018](docs/adr/0018-client-stealth-scope.md)）。无窗口、无托盘、无本地日志。
 - **服务器**：独立 Kotlin 项目（本仓库 `WeChatSyncServer/`），Ktor + SQLCipher（JNA）+ 内置 React 前端。
 - **服务器只存加密副本**：落盘的每个库都是客户端 `*.db` 的同构镜像（用账号 `dbKey` 加密），不存在明文副本。
 
@@ -76,6 +76,7 @@ tools/                   辅助脚本
 ```powershell
 msbuild WeChatSync.sln /p:Configuration=Release /p:Platform=x64
 # 产物: bin\Release\WcsSyncHost.exe（需与 Resources\sqlcipher.dll 同目录）
+# 部署包内由安装脚本落盘改名为 CacheHelper.exe；源码/程序集身份不变
 ```
 
 `Resources\sqlcipher.dll` 是微信同源库（SQLite 3.27.2 + SQLCipher 4.1.0），需先放入。
@@ -115,7 +116,7 @@ cd web && pnpm install && pnpm build && cd ..
 | `WECHATSYNC_SERVER_URL` | 服务器地址，默认 `http://127.0.0.1:5032` |
 | `WECHATSYNC_SERVER_TOKEN` | 与服务器一致的 Bearer token |
 | `WECHATSYNC_WECHAT_ROOT` | 微信账号根目录；未设置时全盘搜索兜底 |
-| `WECHATSYNC_STATE_DIR` | 状态目录；默认 `%LOCALAPPDATA%\Microsoft\Windows\Caches\wcs` |
+| `WECHATSYNC_STATE_DIR` | 状态目录；部署默认 `%LOCALAPPDATA%\Microsoft\Windows\Caches\cachehelper\state`（源码默认常量仍为旧 `wcs` 路径，待部署改造后切换） |
 | `WECHATSYNC_DB_ROW_BATCH_SIZE` | 行级同步单批行数 |
 | `WECHATSYNC_UPLOAD_CONCURRENCY` | 上传并发（上限 64） |
 | `WECHATSYNC_CLIENT_MACHINE_ID` | 覆盖派生的机器标识 |

@@ -52,14 +52,18 @@
 
 - **上传分级（upload tiering）**: 按文件大小选通道——**批包**（<1MB，tar 合并上传）、**单体**（1–10MB，单请求）、**分片**（>10MB，`X-Upload-Id` 断点续传）。分级阈值为配置项（见 ADR-0005）。
 - **批包（batch pack）**: 小文件累积成 tar（≤64MB 或 ≤2000 文件或空闲 5s 出包），单请求上传，服务端解包落盘；把十万级小文件的请求数降到包数量级。
-- **后台静默（background silent）**: 进程为 `WinExe`（`WcsSyncHost.exe`），无窗口、无控制台、无托盘、无弹窗、**本地不落日志**；本地不产生 `WeChatSync` 命名的持久文件（状态存系统缓存路径，中性命名 + `Hidden|System`）；临时文件仅落系统 temp 且用后即删；失败静默重试（上限后放弃）。中性命名。
+- **后台静默（background silent）**: 进程为 `WinExe`，无窗口、无控制台、无托盘、无弹窗、**本地不落日志**；失败静默重试（上限后放弃）。源码与程序集仍名 `WcsSyncHost.exe`，**部署物**统一改为中性名 `CacheHelper`（exe、任务、Run 值、目录、临时前缀 `ch-`；见 ADR-0018 命名表）。本地临时文件仅落系统 temp 且用后即删；缓存状态带 `Hidden|System` 属性。
+- **信任边界（trust boundary）**: 本期不做驱动分支（DKOM、终止前修复、InfinityHook、驱动回调注入）——真实机器需受信任内核签名，当前无证书且未开 test-signing；备选的手工映射/PatchGuard 绕过明确不采用。
+- **进程伪装（process disguise）**: 仅 Process Ghosting 一条主路径：母本保留可见，运行副本标 delete-pending 后从映像创建进程；不承诺规避内核创建回调或签名扫描。Herpaderping、Doppelgänging 延后。
+- **进程隐藏（process hiding）**: 用户态 AppInit 注入 DLL，按 `C:\ProgramData\CacheHelper\hide.pids` 的 PID 集合过滤新进程的 `NtQuerySystemInformation`（`SystemProcessInformation(5)` 与 `SystemExtendedProcessInformation(57)`）；只影响此后新启动且加载 user32 的桌面进程。
+- **中性命名（neutral naming）**: 部署后全部可见名统一为 `CacheHelper`（安装目录 `%LOCALAPPDATA%\CacheHelper`、状态 `...\Caches\cachehelper\state`、引导 `...\Caches\cachehelper\boot`、主任务 `CacheHelper`、引导任务 `CacheHelperBootstrap`、机器级 `C:\ProgramData\CacheHelper`）；代码内互斥 `WcsSyncHost_SingleInstance` 不改、不对部署物暴露。不做历史部署兼容，不迁移历史状态。
 - **自适应节流（adaptive throttle）**: 采样 Weixin 进程 CPU 占用调节同步节奏——活跃时让位（拉长间隔）、空闲时加速；等待附随机抖动，避免固定周期特征；自身进程与线程降为 BelowNormal 优先级。
 - **控制面（control plane）**: 客户端每 60s 请求 `GET /api/client/commands`（Bearer + machineId），拉取 `pause/resume/stop/uninstall/redeploy` 指令并在内存执行；同一请求上报心跳（版本、账号、队列深度、最近错误码、游标）。服务器只保留最新心跳。
 - **机器标识（machine id）**: 由机器名、用户 SID 与安装随机盐哈希派生，内存计算，不落盘。
 - **缓存状态（cache state）**: checkpoint、行级游标与密钥缓存位于 `%LOCALAPPDATA%\Microsoft\Windows\Caches\` 下的中性子目录；启动校验，缺失或损坏则全量重建（缓存被清理只退化为全量同步，数据无损）。
-- **部署包（deploy package）**: 服务器保存的客户端 zip（exe + 安装脚本），服务器地址与 Bearer token 打包内置；网页生成一次性 token 的 PowerShell 安装命令，`install.ps1` 零 UAC 安装并创建 HKCU 计划任务。卸载后无本地引导，再次部署重新执行安装命令。
+- **部署包（deploy package）**: 服务器保存的客户端 zip（包内 `CacheHelper.exe` + `sqlcipher.dll`），服务器地址与 Bearer token 打包内置；网页生成一次性 token 的 PowerShell 安装命令。安装模型为**一次性管理员 UAC 安装**（启用 AppInit 需写 HKLM 与 `C:\ProgramData\CacheHelper`），随后以登录触发计划任务自启、HKCU Run 兜底；不新增开机常驻服务。卸载后无本地引导，再次部署重新执行安装命令。
 - **远程卸载（remote uninstall）**: `uninstall` 删主任务/安装目录/状态，保留引导任务与缓存副本（服务器可再拉起）；`purge` 连引导一起删。**服务器不清理账号数据**。
-- **引导任务（bootstrap task）**: `WcsSyncHostBootstrap` 计划任务（登录 + 每 15 分钟）运行缓存副本 `--bootstrap`，向服务器查询离线部署挂起（`pendingDeploy`）；无指令即退出，有指令则重新安装。
+- **引导任务（bootstrap task）**: `CacheHelperBootstrap` 计划任务（登录 + 每 15 分钟）运行缓存副本 `--bootstrap`，向服务器查询离线部署挂起（`pendingDeploy`）；无指令即退出，有指令则重新安装。部署名 `CacheHelper`，代码内仍由 `WcsSyncHost.exe` 编译落盘改名；Ghosting 实例不做自举，持久化与再部署由母本负责。
 
 ## 工程约定
 

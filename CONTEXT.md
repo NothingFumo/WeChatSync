@@ -46,6 +46,8 @@
 - **朋友圈媒体（sns media）**: CDN 直链要求 `MicroMessenger Client` UA 且不能带 Referer；图片 key 在 `<url key>`、视频 key 在 `<enc key>`，内容为 ISAAC-64 keystream XOR（视频仅加密前 128KB）。服务端 `/sns-media` 代拉并缓存原始字节，前端用微信 wasm 生成 keystream 解密后以 Blob 展示；图片 URL 需拼接 `token` 与 `idx=1`。
 - **媒体缓存（media cache）**: `data/media-cache/sns/<sha256(url)>` 保存朋友圈原始媒体（加密态），避免重复回源；图片解密后仅在浏览器内存/Blob 中呈现。
 - **朋友圈互动（moment interaction）**: `sns.db` 的 `<like_user_list>`/`<comment_user_list>` 提供点赞与评论；评论用 `ref_comment_id` 关联被回复评论并补全 `refNickname`，`<location poiName>` 提供位置。`moments` 接口以 `likes`/`comments`/`location` 返回，前端按微信样式渲染（点赞昵称行 + 评论/回复行）。
+- **语义表（semantic table）**: 客户端库内触发器写入、随行级同步到达服务端的表——防撤回归档表、朋友圈归档表、删除墓碑表；服务端按表角色统一命名并分派（见 ADR-0011、ADR-0015）。
+- **删除墓碑（tombstone）**: 会话或联系人行被物理删除时产生的一行墓碑事件，使“删除”变成可同步的新增行；服务端收到后按目标表删除对应主行。隐藏（UPDATE）与物理删除是两件事，后者才需要墓碑。
 - **撤回（recall）**: 微信客户端行为；用户撤回时客户端库内触发器归档原始行，服务器按三态视图展示；服务端没有撤回下发指令。
 
 - **上传分级（upload tiering）**: 按文件大小选通道——**批包**（<1MB，tar 合并上传）、**单体**（1–10MB，单请求）、**分片**（>10MB，`X-Upload-Id` 断点续传）。分级阈值为配置项（见 ADR-0005）。

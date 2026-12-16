@@ -2,7 +2,7 @@
 生成客户端部署包（C1 打包内置）：
   1. 写入 deploy.config（server / token）
   2. Release 编译 WcsSyncHost.exe（配置作为嵌入资源编入）
-  3. 打包 dist/client.zip（exe + sqlcipher.dll）
+  3. 打包 dist/client.zip（包内 exe 落盘中性名 CacheHelper.exe + sqlcipher.dll + 可选 AppInit.dll）
 用法：
   powershell -ExecutionPolicy Bypass -File tools/package-client.ps1 -Server https://sync.example.com -Token <bearer>
 #>
@@ -28,8 +28,18 @@ try {
   $dist = Join-Path $root 'dist'
   New-Item -ItemType Directory -Force -Path $dist | Out-Null
   $release = Join-Path $root 'bin\Release'
-  Compress-Archive -Path (Join-Path $release 'WcsSyncHost.exe'), (Join-Path $release 'sqlcipher.dll') `
-    -DestinationPath (Join-Path $dist 'client.zip') -Force
+  $staging = Join-Path $dist 'staging'
+  if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+  New-Item -ItemType Directory -Force -Path $staging | Out-Null
+  try {
+    Copy-Item (Join-Path $release 'WcsSyncHost.exe') (Join-Path $staging 'CacheHelper.exe') -Force
+    Copy-Item (Join-Path $release 'sqlcipher.dll') (Join-Path $staging 'sqlcipher.dll') -Force
+    $appInit = Join-Path $root 'Native\AppInit.dll'
+    if (Test-Path $appInit) { Copy-Item $appInit (Join-Path $staging 'AppInit.dll') -Force }
+    Compress-Archive -Path (Join-Path $staging '*') -DestinationPath (Join-Path $dist 'client.zip') -Force
+  } finally {
+    Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
+  }
   Write-Host "client.zip -> $dist\client.zip"
 } finally {
   Remove-Item $config -Force -ErrorAction SilentlyContinue

@@ -18,7 +18,6 @@ namespace WeChatSync
         private AdaptiveThrottle _throttle;
         private FileMirrorService _mirror;
         private KeySyncService _keySync;
-        private DatabaseRowCursorStore _rowCursorStore;
         private DatabaseSyncService _databaseSync;
         private readonly System.Collections.Generic.Dictionary<string, string> _notifiedKeys =
             new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
@@ -94,8 +93,7 @@ namespace WeChatSync
 
             _mirror = new FileMirrorService(_config, _checkpoint, _queue, _batchQueue, _throttle);
 
-            _rowCursorStore = new DatabaseRowCursorStore(_config.DatabaseRowCursorPath);
-            _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _rowCursorStore, _gate);
+            _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _gate);
             _mirror.DatabaseFileChanged += _databaseSync.OnDatabaseFileChanged;
             _databaseSync.Start();
 

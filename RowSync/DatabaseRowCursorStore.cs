@@ -13,7 +13,7 @@ namespace WeChatSync.RowSync
     /// 撤回场景由防撤回触发器归档表兜底（归档表只插入不删，rowid 单调）；
     /// 微信正常不删普通消息行，风险可接受。
     /// </summary>
-    public sealed class DatabaseRowCursorStore
+    internal sealed class DatabaseRowCursorStore
     {
         private readonly object _syncRoot = new object();
         private readonly string _path;

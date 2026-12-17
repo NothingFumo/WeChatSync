@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using WeChatSync.RowSync;
 
 namespace WeChatSync
 {
@@ -15,12 +16,6 @@ namespace WeChatSync
     public interface IUploadClient
     {
         Task<bool> UploadAsync(UploadItem item, CancellationToken cancellationToken);
-    }
-
-    /// <summary>行级同步客户端抽象。</summary>
-    public interface IDatabaseSyncClient
-    {
-        Task<bool> UploadDatabaseChangesAsync(DatabaseSyncItem item, CancellationToken cancellationToken);
     }
 
     /// <summary>小文件批包上传客户端抽象。</summary>
@@ -36,7 +31,7 @@ namespace WeChatSync
     /// POST /api/sync/database-changes（JSON 载荷，batchId/highWatermark 幂等）
     /// 可选 Bearer。数据库文件与密钥文件均走 files 端点原样上传。
     /// </summary>
-    public sealed class HttpUploadClient : IUploadClient, IDatabaseSyncClient, IBatchUploadClient, IDisposable
+    public sealed class HttpUploadClient : IUploadClient, IBatchUploadClient, IRowSyncTransport, IDisposable
     {
         private readonly HttpClient _httpClient;
         private readonly Uri _uploadUri;
@@ -279,25 +274,32 @@ namespace WeChatSync
             content.Headers.Add("X-Mtime", file.LastWriteTimeUtc.ToString("o", CultureInfo.InvariantCulture));
         }
 
-        public async Task<bool> UploadDatabaseChangesAsync(DatabaseSyncItem item, CancellationToken cancellationToken)
+        public async Task<RowSyncRawResponse> SendDatabaseChangesAsync(
+            string accountId,
+            string payloadJson,
+            CancellationToken cancellationToken)
         {
-            if (item == null) throw new ArgumentNullException("item");
-
-            var json = DatabaseSyncPayload.Build(item);
             // 行级载荷超时收窄到 UploadTimeout（HttpClient.Timeout 已放大给文件通道）
             using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 timeoutCts.CancelAfter(_rowTimeout);
-                using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
+                using (var content = new StringContent(payloadJson ?? string.Empty, Encoding.UTF8, "application/json"))
                 using (var request = new HttpRequestMessage(HttpMethod.Post, _databaseChangesUri))
                 {
                     request.Content = content;
                     // 服务端从 X-Account 取账号(契约与 files 通道一致),缺失直接 400
-                    request.Headers.Add("X-Account", item.AccountId ?? string.Empty);
+                    request.Headers.Add("X-Account", accountId ?? string.Empty);
                     ApplyAuthHeader(request);
                     using (var response = await _httpClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false))
                     {
-                        return response.IsSuccessStatusCode;
+                        var body = response.IsSuccessStatusCode
+                            ? await response.Content.ReadAsStringAsync().ConfigureAwait(false)
+                            : null;
+                        return new RowSyncRawResponse
+                        {
+                            IsSuccessStatusCode = response.IsSuccessStatusCode,
+                            Body = body,
+                        };
                     }
                 }
             }

@@ -70,9 +70,10 @@ namespace WeChatSync.RowSync
             DatabaseRowCursorStore cursorStore,
             int maxRows,
             SqlcipherConnection connection,
+            RowSyncMode mode,
             CancellationToken cancellationToken)
         {
-            return Task.Run(() => ReadRows(item, cursorStore, maxRows, connection, cancellationToken), cancellationToken);
+            return Task.Run(() => ReadRows(item, cursorStore, maxRows, connection, mode, cancellationToken), cancellationToken);
         }
 
         private DatabaseRowReadResult ReadRows(
@@ -80,6 +81,7 @@ namespace WeChatSync.RowSync
             DatabaseRowCursorStore cursorStore,
             int maxRows,
             SqlcipherConnection connection,
+            RowSyncMode mode,
             CancellationToken cancellationToken)
         {
             if (item == null) return DatabaseRowReadResult.Fail("数据库同步项为空");
@@ -105,7 +107,7 @@ namespace WeChatSync.RowSync
             {
                 // 连接由调用方（DatabaseSyncService）长连接持有并复用；
                 // 业务库按路径懒打开（同一密钥），避免每批 KDF 重派生
-                return ReadRowsFromOpenHandle(connection, item, cursorStore, limit, cancellationToken);
+                return ReadRowsFromOpenHandle(connection, item, cursorStore, limit, mode, cancellationToken);
             }
             catch (OperationCanceledException)
             {
@@ -126,6 +128,7 @@ namespace WeChatSync.RowSync
             DatabaseSyncItem item,
             DatabaseRowCursorStore cursorStore,
             int maxRows,
+            RowSyncMode mode,
             CancellationToken cancellationToken)
         {
             var db = connection.GetDatabase(item.PrimaryDatabasePath);
@@ -145,7 +148,7 @@ namespace WeChatSync.RowSync
             var tables = SqlcipherInterop.Query(db,
                 "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name");
 
-            var todayOnly = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase);
+            var todayOnly = mode == RowSyncMode.Today;
             long dayStart = 0;
             if (todayOnly)
             {
@@ -157,8 +160,7 @@ namespace WeChatSync.RowSync
             var tableWatermarks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var hasMoreRows = false;
             // 单批载荷字节预算：避免大字段/大量行把 JSON、UTF-8 副本和工作集同时推到数百 MB
-            var fastMode = todayOnly
-                || string.Equals(item.Mode, "reconcile", StringComparison.OrdinalIgnoreCase);
+            var fastMode = mode.IsFast();
             var payloadByteBudget = fastMode ? 2048L * 1024 : 768L * 1024;
             long payloadBytes = 0;
 

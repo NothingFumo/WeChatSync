@@ -137,11 +137,8 @@ namespace WeChatSync
 
         public string ChangeKind { get; set; }
 
-        /// <summary>同步模式：backlog=历史增量（后台慢速）；today=当日消息（优先）。</summary>
-        public string Mode { get; set; } = "backlog";
-
         /// <summary>当日优先通道的内存游标（表名 → rowid），不写入持久水位。</summary>
-        public Dictionary<string, long> TodayCursors { get; } =
+        internal Dictionary<string, long> TodayCursors { get; } =
             new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         public DateTime LastWriteUtc { get; set; }
 

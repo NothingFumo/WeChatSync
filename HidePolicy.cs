@@ -52,6 +52,12 @@ namespace WeChatSync
                             if (int.TryParse(line.Trim(), out existing) && existing > 0) pids.Add(existing);
                         }
                     }
+                    if (add)
+                    {
+                        // 异常退出/强杀会留下过期 PID；PID 被系统回收后残留条目会误伤无辜进程。
+                        // 只在登记新实例时清理已不存在的 PID，避免 Unregister 误删其他存活实例。
+                        pids.RemoveWhere(existing => existing != pid && !IsAlive(existing));
+                    }
                     var changed = add ? pids.Add(pid) : pids.Remove(pid);
                     if (!changed) return false;
                     var text = pids.Count == 0 ? string.Empty : string.Join("\n", pids.OrderBy(p => p)) + "\n";
@@ -72,6 +78,21 @@ namespace WeChatSync
         public static void UnregisterSelf()
         {
             try { Unregister(Process.GetCurrentProcess().Id); } catch { }
+        }
+
+        private static bool IsAlive(int pid)
+        {
+            try
+            {
+                using (var process = Process.GetProcessById(pid))
+                {
+                    return !process.HasExited;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

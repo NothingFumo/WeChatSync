@@ -3,6 +3,8 @@ import { ChevronLeft, Copy, Download, ImageOff, MapPin, MessagesSquare, Mic, Mor
 import { toPng } from 'html-to-image'
 import { useWechatClient } from '@/lib/clientContext'
 import type { Message, MessagePage, Session } from '@/lib/generated/contract'
+import { canPollLiveMessages, mergeLatestMessages } from '@/lib/liveRefresh'
+import { useLiveLatestMessages } from '@/lib/liveRefreshReact'
 import type { RevokeMode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { Avatar } from '@/components/Avatar'
@@ -214,6 +216,29 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
       setLoading(false)
     }
   }
+
+  const livePollingEnabled =
+    !!sessionUsername &&
+    canPollLiveMessages({ query, kind, sender, fromDate, toDate, anchor })
+  const liveMessages = useLiveLatestMessages(
+    wxid,
+    sessionUsername,
+    revokeMode,
+    livePollingEnabled,
+  )
+
+  useEffect(() => {
+    if (!livePollingEnabled || liveMessages.revision === 0) return
+    const el = listRef.current
+    const atBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80
+    setMessages((prev) => mergeLatestMessages(prev, liveMessages.messages))
+    if (atBottom) {
+      requestAnimationFrame(() => {
+        const current = listRef.current
+        if (current) current.scrollTop = current.scrollHeight
+      })
+    }
+  }, [livePollingEnabled, liveMessages.revision, liveMessages.messages])
 
   async function exportImage() {
     if (!session || exporting || !exportRef.current) return

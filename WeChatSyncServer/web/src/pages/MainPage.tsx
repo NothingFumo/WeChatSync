@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { useWechatClient } from '@/lib/clientContext'
 import { useIsDesktop } from '@/lib/use-is-desktop'
-import type { Session } from '@/lib/generated/contract'
+import { useLiveSessions } from '@/lib/liveRefreshReact'
 import { ChatView } from '@/features/main/ChatView'
 import { ContactsView } from '@/features/main/ContactsView'
 import { MeView } from '@/features/main/MeView'
@@ -12,30 +11,17 @@ import { SessionList } from '@/features/main/SessionList'
 
 export function MainPage() {
   const { wxid = '' } = useParams()
-  const client = useWechatClient()
   const desktop = useIsDesktop()
   const [tab, setTab] = useState<MainTab>('chat')
-  const [sessions, setSessions] = useState<Session[]>([])
-  const [selected, setSelected] = useState<Session | null>(null)
-  const [error, setError] = useState('')
-
-  useEffect(() => {
-    setSessions([])
-    setSelected(null)
-    setError('')
-    client
-      .sessions(wxid)
-      .then(setSessions)
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)))
-  }, [client, wxid])
+  const { sessions, selected, error, select } = useLiveSessions(wxid)
 
   const list = (
     <SessionList
       wxid={wxid}
       sessions={sessions}
-      error={error}
+      error={error ?? undefined}
       selected={selected?.username}
-      onSelect={setSelected}
+      onSelect={select}
       onOpenContacts={() => setTab('contacts')}
     />
   )
@@ -47,7 +33,7 @@ export function MainPage() {
       <div className="flex h-full flex-col">
         <div className="min-h-0 flex-1">
           {chatting ? (
-            <ChatView wxid={wxid} session={selected} onBack={() => setSelected(null)} />
+            <ChatView wxid={wxid} session={selected} onBack={() => select(null)} />
           ) : tab === 'chat' ? (
             list
           ) : tab === 'contacts' ? (
@@ -63,7 +49,7 @@ export function MainPage() {
             active={tab}
             onChange={(next) => {
               setTab(next)
-              if (next !== 'chat') setSelected(null)
+              if (next !== 'chat') select(null)
             }}
           />
         ) : null}
@@ -77,7 +63,7 @@ export function MainPage() {
       {tab === 'chat' ? (
         <>
           <aside className="w-[300px] shrink-0 border-r border-wx-border">{list}</aside>
-          <ChatView wxid={wxid} session={selected} onBack={() => setSelected(null)} />
+          <ChatView wxid={wxid} session={selected} onBack={() => select(null)} />
         </>
       ) : tab === 'contacts' ? (
         <div className="min-w-0 flex-1">

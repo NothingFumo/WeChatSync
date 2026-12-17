@@ -235,7 +235,7 @@ namespace WeChatSync.RowSync
         private void Admit(DatabaseSyncItem item, RowSyncMode mode)
         {
             // 无密钥账号（如未登录/未提取到 key）不入队，避免堵塞有密钥账号；
-            // 密钥就绪后由 KeyRefreshed 回调触发重扫重新入队。
+            // 密钥就绪后由 KeyChanged 回调触发重扫重新入队。
             if (item == null || string.IsNullOrWhiteSpace(_keyProvider(item.AccountId)))
             {
                 return;

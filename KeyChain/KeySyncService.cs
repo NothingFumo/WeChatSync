@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
+
 
 namespace WeChatSync.KeyChain
 {
@@ -14,7 +16,10 @@ namespace WeChatSync.KeyChain
         private readonly SyncConfig _config;
         private readonly KeyStore _keyStore;
         private readonly UploadModule _upload;
+        private readonly object _versionedKeysRoot = new object();
+        private readonly HashSet<string> _versionedDbKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool _subscribed;
+
 
         public KeySyncService(SyncConfig config, KeyStore keyStore, UploadModule upload)
         {
@@ -25,20 +30,21 @@ namespace WeChatSync.KeyChain
 
         public void Start()
         {
-            // 启动时补传本地缓存的密钥（checkpoint 会跳过已同步版本）
+            // 本地已版本化的 dbKey 一次性载入内存；启动时补传尚未版本化的缓存密钥
+            LoadVersionedDbKeys();
             foreach (var key in _keyStore.Snapshot())
             {
                 UploadVersion(key);
             }
-            _keyStore.KeyRefreshed += OnKeyRefreshed;
+            _keyStore.KeyChanged += OnKeyChanged;
             _subscribed = true;
-
         }
 
-        private void OnKeyRefreshed(object sender, WeChatKeyResult key)
+        private void OnKeyChanged(object sender, WeChatKeyResult key)
         {
             UploadVersion(key);
         }
+
 
         private void UploadVersion(WeChatKeyResult key)
         {
@@ -46,9 +52,12 @@ namespace WeChatSync.KeyChain
             {
                 return;
             }
-            if (HasVersionWithSameKey(key))
+            lock (_versionedKeysRoot)
             {
-                return; // 同 dbKey 已上传过（dbKey 生成后不变），不重复
+                if (!_versionedDbKeys.Add(key.DbKey))
+                {
+                    return; // 同 dbKey 已版本化（dbKey 生成后不变），不重复
+                }
             }
 
             try
@@ -86,9 +95,13 @@ namespace WeChatSync.KeyChain
             }
             catch (Exception)
             {
-
+                lock (_versionedKeysRoot)
+                {
+                    _versionedDbKeys.Remove(key.DbKey);
+                }
             }
         }
+
 
         /// <summary>密钥文件仅当前用户可读（与 secrets/ 的 DPAPI 同等级保护）。</summary>
         private static void RestrictFileAccess(string path)
@@ -110,36 +123,55 @@ namespace WeChatSync.KeyChain
             }
         }
 
-        /// <summary>本地版本目录中是否已存在同 dbKey 的版本文件（失效重提取会拿到相同 key，去重避免重复上传）。</summary>
-        private bool HasVersionWithSameKey(WeChatKeyResult key)
+        /// <summary>启动时一次性读取本地版本文件中的 dbKey，建立内存去重索引（事件路径不再扫盘）。</summary>
+        private void LoadVersionedDbKeys()
         {
             try
             {
-                var directory = Path.Combine(_config.KeyVersionDirectory, key.WxId);
-                if (!Directory.Exists(directory))
+                var root = _config.KeyVersionDirectory;
+                if (!Directory.Exists(root))
                 {
-                    return false;
+                    return;
                 }
-                var marker = "dbKey:" + key.DbKey;
-                foreach (var file in Directory.GetFiles(directory, "*.txt"))
+                foreach (var directory in Directory.GetDirectories(root))
                 {
-                    if (File.ReadAllText(file).Contains(marker))
+                    foreach (var file in Directory.GetFiles(directory, "*.txt"))
                     {
-                        return true;
+                        try
+                        {
+                            foreach (var line in File.ReadLines(file))
+                            {
+                                if (line.StartsWith("dbKey:", StringComparison.Ordinal))
+                                {
+                                    var dbKey = line.Substring("dbKey:".Length).Trim();
+                                    if (!string.IsNullOrEmpty(dbKey))
+                                    {
+                                        lock (_versionedKeysRoot)
+                                        {
+                                            _versionedDbKeys.Add(dbKey);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
                     }
                 }
             }
             catch
             {
             }
-            return false;
         }
 
         public void Dispose()
         {
             if (_subscribed)
             {
-                _keyStore.KeyRefreshed -= OnKeyRefreshed;
+                _keyStore.KeyChanged -= OnKeyChanged;
+
                 _subscribed = false;
             }
         }

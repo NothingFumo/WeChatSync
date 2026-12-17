@@ -10,27 +10,38 @@ using System.Threading.Tasks;
 namespace WeChatSync.KeyChain
 {
     /// <summary>
-    /// 密钥仓库：内存缓存 + DPAPI 加密落盘 + 运行时刷新循环。
-    /// 数据库同步通过 <see cref="GetKey"/> 获取密钥，无密钥时被门控不启动。
+    /// 密钥仓库：内存缓存 + DPAPI 加密落盘 + 运行时刷新循环，经 IKeyExtractor adapter
+    /// 获取密钥（生产封装 WeChatKeyExtractor，测试注入 fake）。KeyChanged 只在
+    /// (wxid, dbKey) 首次出现或变化时触发；数据库同步通过 <see cref="GetKey"/> 取密钥。
     /// </summary>
     public sealed class KeyStore : IDisposable
     {
         private readonly SyncConfig _config;
+        private readonly IKeyExtractor _extractor;
         private readonly object _syncRoot = new object();
         private readonly Dictionary<string, WeChatKeyResult> _byWxid =
             new Dictionary<string, WeChatKeyResult>(StringComparer.OrdinalIgnoreCase);
+        // 已通知过的 dbKey（跨失效保留）：失效后重提取同值不重复触发 KeyChanged
+        private readonly Dictionary<string, string> _lastNotifiedKeys =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private readonly ManualResetEventSlim _keyInvalidated = new ManualResetEventSlim(false);
         private DateTime _lastInvalidatedAt = DateTime.MinValue;
         private Task _refreshLoop;
 
-        /// <summary>新账号密钥或密钥变化时触发（供密钥同步服务上传服务器）。</summary>
-        public event EventHandler<WeChatKeyResult> KeyRefreshed;
+        /// <summary>只在 (wxid, dbKey) 首次出现或变化时触发；失效后重提取相同 dbKey 不触发。</summary>
+        public event EventHandler<WeChatKeyResult> KeyChanged;
 
-        public KeyStore(SyncConfig config)
+        public KeyStore(SyncConfig config) : this(config, new WeChatKeyExtractorAdapter())
+        {
+        }
+
+        internal KeyStore(SyncConfig config, IKeyExtractor extractor)
         {
             _config = config;
+            _extractor = extractor ?? new WeChatKeyExtractorAdapter();
         }
+
 
         public void Start()
         {
@@ -97,30 +108,40 @@ namespace WeChatSync.KeyChain
                 // 缺 key（启动无缓存 / 失效后）：检测微信 → 完整提取一次
                 try
                 {
-                    if (!WeChatKeyExtractor.IsWeixinRunning())
+                    if (!_extractor.IsWeixinRunning())
+
                     {
                         consecutiveFailures = 0;
                         await Task.Delay(_config.KeyRefreshInterval, token).ConfigureAwait(false);
                         continue;
                     }
 
-                    var results = WeChatKeyExtractor.ExtractAll();
+                    var results = _extractor.ExtractAll();
                     if (results.Count > 0)
                     {
                         foreach (var result in results)
                         {
+                            if (result == null || string.IsNullOrWhiteSpace(result.WxId)) continue;
+                            bool changed;
                             lock (_syncRoot)
                             {
+                                string previousNotified;
+                                changed = !_lastNotifiedKeys.TryGetValue(result.WxId, out previousNotified)
+                                          || !string.Equals(previousNotified, result.DbKey, StringComparison.Ordinal);
                                 _byWxid[result.WxId] = result;
+                                if (changed) _lastNotifiedKeys[result.WxId] = result.DbKey;
                             }
                             // 媒体密钥：离线派生通道优先（可用真实 .dat 自验证），
                             // 内存提取的 imageXorKey/imageAesKey 依赖 cfg 槽位偏移，改版易算错
                             EnrichMediaKeys(result);
                             SaveToDisk(result);
-                            var handler = KeyRefreshed;
-                            if (handler != null)
+                            if (changed)
                             {
-                                handler(this, result);
+                                var handler = KeyChanged;
+                                if (handler != null)
+                                {
+                                    handler(this, result);
+                                }
                             }
                         }
                         consecutiveFailures = 0;
@@ -323,7 +344,9 @@ namespace WeChatSync.KeyChain
                         lock (_syncRoot)
                         {
                             _byWxid[wxid] = cached;
+                            _lastNotifiedKeys[wxid] = cached.DbKey;
                         }
+
                     }
                     catch
                     {

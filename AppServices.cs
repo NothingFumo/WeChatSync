@@ -17,9 +17,8 @@ namespace WeChatSync
         private FileMirrorService _mirror;
         private KeySyncService _keySync;
         private DatabaseSyncService _databaseSync;
-        private readonly System.Collections.Generic.Dictionary<string, string> _notifiedKeys =
-            new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
         private TriggerDeployer _triggerDeployer;
+
         private readonly SyncGate _gate = new SyncGate();
         private readonly System.Threading.CancellationTokenSource _lifetime =
             new System.Threading.CancellationTokenSource();
@@ -58,20 +57,11 @@ namespace WeChatSync
             _uploadModule.Start();
 
             _keyStore = new KeyStore(_config);
-            _keyStore.KeyRefreshed += (sender, key) =>
+            _keyStore.KeyChanged += (sender, key) =>
             {
                 try
                 {
                     if (key == null || string.IsNullOrEmpty(key.WxId) || string.IsNullOrEmpty(key.DbKey)) return;
-                    bool changed;
-                    lock (_notifiedKeys)
-                    {
-                        string previous;
-                        changed = !_notifiedKeys.TryGetValue(key.WxId, out previous)
-                                  || !string.Equals(previous, key.DbKey, StringComparison.Ordinal);
-                        if (changed) _notifiedKeys[key.WxId] = key.DbKey;
-                    }
-                    if (!changed) return;
                     if (_mirror != null) _mirror.RequestRescan();
                     if (_databaseSync != null) _databaseSync.RequestRescan();
                 }
@@ -79,6 +69,7 @@ namespace WeChatSync
                 {
                 }
             };
+
             _keyStore.Start();
 
             _keySync = new KeySyncService(_config, _keyStore, _uploadModule);

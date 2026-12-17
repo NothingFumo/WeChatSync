@@ -95,11 +95,12 @@ namespace WeChatSync
             // 数据库文件变更（可能新增消息表）→ 立即补装防撤回触发器，缩小保护窗口
             _mirror.DatabaseFileChanged += (accountId, relativePath, sourcePath) =>
             {
-                if (relativePath != null && relativePath.IndexOf("/message/", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (relativePath != null && AccountLayout.IsMessageDatabase(relativePath))
                 {
                     _triggerDeployer.RequestDeploy();
                 }
             };
+
 
             _mirror.Start();
         }

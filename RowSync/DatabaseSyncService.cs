@@ -7,7 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using WeChatSync.KeyChain;
-using static WeChatSync.RowSync.WeChatLibrary;
+
 
 namespace WeChatSync.RowSync
 {
@@ -101,9 +101,10 @@ namespace WeChatSync.RowSync
         private static readonly TimeSpan ReconcileInterval = TimeSpan.FromMinutes(30);
         private static readonly string[] SmallTableDatabases =
         {
-            "db_storage/contact/contact.db",
-            "db_storage/session/session.db",
+            AccountLayout.ContactDatabaseRelativePath,
+            AccountLayout.SessionDatabaseRelativePath,
         };
+
 
         private readonly SyncConfig _config;
         private readonly IRowSyncTransport _transport;
@@ -562,8 +563,9 @@ namespace WeChatSync.RowSync
             {
                 foreach (var relative in SmallTableDatabases)
                 {
-                    var path = Path.Combine(account.DirectoryPath, relative.Replace('/', '\\'));
+                    var path = AccountLayout.ResolveDatabasePath(account.DirectoryPath, relative);
                     if (!File.Exists(path)) continue;
+
                     var item = BuildItem(account.Wxid, relative, path);
                     if (item == null) continue;
                     _cursorStore.ResetDatabase(account.Wxid, relative);
@@ -578,17 +580,14 @@ namespace WeChatSync.RowSync
             if (root == null) return;
             foreach (var account in AccountDiscovery.DiscoverAccounts(root))
             {
-                var messageDir = Path.Combine(account.DirectoryPath, "db_storage", "message");
-                if (!Directory.Exists(messageDir)) continue;
-                foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
+                foreach (var dbFile in AccountLayout.MessageDatabases(account.DirectoryPath))
                 {
-                    if (Path.GetFileName(dbFile).IndexOf("fts", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                    var relative = "db_storage/message/" + Path.GetFileName(dbFile);
-                    var item = BuildItem(account.Wxid, relative, dbFile);
+                    var item = BuildItem(account.Wxid, dbFile.RelativePath, dbFile.SourcePath);
                     if (item == null) continue;
                     Admit(item, RowSyncMode.Today);
                 }
             }
+
         }
 
         private DatabaseSyncItem BuildItem(string accountId, string primaryRelativePath, string primarySourcePath)
@@ -606,7 +605,8 @@ namespace WeChatSync.RowSync
             return new DatabaseSyncItem
             {
                 AccountId = accountId,
-                AccountDirectoryPath = FindAccountDirectory(AccountDiscovery.FindRoot(_config.RootSearchPath), accountId),
+                AccountDirectoryPath = AccountLayout.FindAccountDirectory(AccountDiscovery.FindRoot(_config.RootSearchPath), accountId),
+
                 DatabaseRelativePath = primaryRelativePath,
                 PrimaryDatabasePath = primarySourcePath,
                 ChangeKind = "changed",
@@ -690,7 +690,8 @@ namespace WeChatSync.RowSync
             try
             {
                 DropRowConnection();
-                var sessionDbPath = FindSessionDb(Path.Combine(item.AccountDirectoryPath, "db_storage"));
+                var sessionDbPath = AccountLayout.FindSessionDb(item.AccountDirectoryPath);
+
                 if (string.IsNullOrWhiteSpace(sessionDbPath))
                 {
                     return null;

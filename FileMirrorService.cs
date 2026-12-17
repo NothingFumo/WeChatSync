@@ -116,11 +116,12 @@ namespace WeChatSync
                 EnsureWatcher(account);
 
                 // 先通知数据库文件入队行级同步，避免海量文件计划/节流阻塞 backlog 行读取
-                foreach (var dbFile in EnumerateDatabaseFiles(account.DirectoryPath))
+                foreach (var dbFile in AccountLayout.Databases(account.DirectoryPath))
                 {
-                    NotifyDatabaseChanged(account.Wxid, dbFile.Key, dbFile.Value);
+                    NotifyDatabaseChanged(account.Wxid, dbFile.RelativePath, dbFile.SourcePath);
                     planned++;
                 }
+
 
                 var items = FileSyncPlanner.PlanAccountFiles(account);
                 var highWater = Math.Max(256, _config.FileQueueHighWaterItems);
@@ -140,20 +141,6 @@ namespace WeChatSync
 
         }
 
-        private static IEnumerable<KeyValuePair<string, string>> EnumerateDatabaseFiles(string accountDirectory)
-        {
-            var dbStorage = Path.Combine(accountDirectory, "db_storage");
-            if (!Directory.Exists(dbStorage)) yield break;
-            var prefix = accountDirectory.TrimEnd('\\', '/') + "\\";
-            foreach (var file in Directory.GetFiles(dbStorage, "*.db", SearchOption.AllDirectories))
-            {
-                var full = Path.GetFullPath(file);
-                yield return new KeyValuePair<string, string>(
-                    full.Substring(prefix.Length).Replace('\\', '/'),
-                    full);
-            }
-        }
-
         private void NotifyDatabaseChanged(string accountId, string relativePath, string sourcePath)
         {
             var handler = DatabaseFileChanged;
@@ -161,20 +148,10 @@ namespace WeChatSync
             {
                 return;
             }
-            var primaryRelative = FileSyncPlanner.GetPrimaryDatabaseRelativePath(relativePath);
-            var primarySource = ResolvePrimaryPath(sourcePath, primaryRelative);
-            handler(accountId, primaryRelative, primarySource);
+            var primary = AccountLayout.ResolveDatabaseFile(relativePath, sourcePath);
+            handler(accountId, primary.RelativePath, primary.SourcePath);
         }
 
-        private static string ResolvePrimaryPath(string sourcePath, string primaryRelativePath)
-        {
-            var directory = Path.GetDirectoryName(sourcePath);
-            if (string.IsNullOrEmpty(directory))
-            {
-                return sourcePath;
-            }
-            return Path.Combine(directory, Path.GetFileName(primaryRelativePath));
-        }
 
         private void EnsureWatcher(WeChatAccount account)
         {
@@ -246,15 +223,16 @@ namespace WeChatSync
                 {
                     return;
                 }
-                if (FileSyncPlanner.IsMirrorExcluded(relativePath))
+                if (AccountLayout.IsMirrorExcluded(relativePath))
                 {
                     // db_storage/cache：不进镜像；db_storage 事件触发行级同步
-                    if (FileSyncPlanner.IsDatabaseSyncCandidate(relativePath))
+                    if (AccountLayout.IsDatabaseSyncCandidate(relativePath))
                     {
                         NotifyDatabaseChanged(account.Wxid, relativePath, fullPath);
                     }
                     return;
                 }
+
 
                 var info = new FileInfo(fullPath);
                 if (!info.Exists) return;
@@ -263,7 +241,8 @@ namespace WeChatSync
                     AccountId = account.Wxid,
                     SourcePath = fullPath,
                     RelativePath = relativePath,
-                    ContentKind = FileSyncPlanner.InferContentKind(relativePath),
+                    ContentKind = AccountLayout.InferContentKind(relativePath),
+
                     Length = info.Length,
                     LastWriteUtc = info.LastWriteTimeUtc,
                 };

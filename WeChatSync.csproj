@@ -57,7 +57,9 @@
 
   <ItemGroup>
     <Compile Include="AccountDiscovery.cs" />
+    <Compile Include="AccountLayout.cs" />
     <Compile Include="TarPackWriter.cs" />
+
     <Compile Include="AdaptiveThrottle.cs" />
     <Compile Include="AppServices.cs" />
     <Compile Include="FileMirrorService.cs" />

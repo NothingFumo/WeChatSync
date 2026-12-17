@@ -104,7 +104,8 @@ namespace WeChatSync.RowSync
         {
             var result = new AccountDeployResult { WxId = key.WxId };
             var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
-            var accountDirectory = FindAccountDirectory(root, key.WxId);
+            var accountDirectory = AccountLayout.FindAccountDirectory(root, key.WxId);
+
             if (accountDirectory == null)
             {
 
@@ -112,7 +113,7 @@ namespace WeChatSync.RowSync
                 return result;
             }
 
-            var sessionDbPath = FindSessionDb(Path.Combine(accountDirectory, "db_storage"));
+            var sessionDbPath = AccountLayout.FindSessionDb(accountDirectory);
             if (sessionDbPath == null)
             {
 
@@ -124,26 +125,20 @@ namespace WeChatSync.RowSync
             {
                 using (var connection = SqlcipherConnection.Open(sessionDbPath, key.DbKey))
                 {
-                        // 消息库：db_storage/message 下所有 .db
-                        var messageDir = Path.Combine(accountDirectory, "db_storage", "message");
-                        if (!Directory.Exists(messageDir))
-                        {
-                            result.Failed++;
-                            return result;
-                        }
-                    foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
+                    if (!AccountLayout.HasMessageDatabaseDirectory(accountDirectory))
                     {
-                        // FTS 索引库的影子表也带 local_type，但不是消息主表：跳过，避免重复归档
-                        if (Path.GetFileName(dbFile).IndexOf("fts", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            continue;
-                        }
-                        var db = connection.GetDatabase(dbFile);
+                        result.Failed++;
+                        return result;
+                    }
+                    // 消息主库：db_storage/message 下的 .db（FTS 库排除归 AccountLayout）
+                    foreach (var dbFile in AccountLayout.MessageDatabases(accountDirectory))
+                    {
+                        var db = connection.GetDatabase(dbFile.SourcePath);
                         DeployDatabase(db, result);
                     }
 
                     // 朋友圈库：SnsTimeLine 删除归档（无 local_type 条件；归档行由触发器记录）
-                    var snsDbPath = Path.Combine(accountDirectory, "db_storage", "sns", "sns.db");
+                    var snsDbPath = AccountLayout.SnsDatabasePath(accountDirectory);
                     if (File.Exists(snsDbPath))
                     {
                         DeploySnsArchive(connection.GetDatabase(snsDbPath), result);
@@ -151,10 +146,11 @@ namespace WeChatSync.RowSync
 
                     // 删除墓碑：会话与联系人都会物理删除行，rowid 水位读不到（删除不产生新行）
                     DeployTombstone(connection, accountDirectory,
-                        "db_storage/session/session.db", "SessionTable", "session", "username", result);
+                        AccountLayout.SessionDatabaseRelativePath, "SessionTable", "session", "username", result);
                     DeployTombstone(connection, accountDirectory,
-                        "db_storage/contact/contact.db", "contact", "contact", "username", result);
+                        AccountLayout.ContactDatabaseRelativePath, "contact", "contact", "username", result);
                 }
+
             }
             catch (SqlcipherException ex)
             {
@@ -261,7 +257,8 @@ namespace WeChatSync.RowSync
         {
             try
             {
-                var dbPath = Path.Combine(accountDirectory, dbRelativePath.Replace('/', '\\'));
+                var dbPath = AccountLayout.ResolveDatabasePath(accountDirectory, dbRelativePath);
+
                 if (!File.Exists(dbPath))
                 {
                     return;
@@ -388,21 +385,20 @@ namespace WeChatSync.RowSync
         public void UninstallAll(string wxid)
         {
             var root = AccountDiscovery.FindRoot(_config.RootSearchPath);
-            var accountDirectory = FindAccountDirectory(root, wxid);
+            var accountDirectory = AccountLayout.FindAccountDirectory(root, wxid);
             if (accountDirectory == null) return;
 
-            var sessionDbPath = FindSessionDb(Path.Combine(accountDirectory, "db_storage"));
+            var sessionDbPath = AccountLayout.FindSessionDb(accountDirectory);
             if (sessionDbPath == null) return;
             var key = _keyStore.GetKey(wxid);
             if (key == null || string.IsNullOrWhiteSpace(key.DbKey)) return;
 
             using (var connection = SqlcipherConnection.Open(sessionDbPath, key.DbKey))
             {
-                var messageDir = Path.Combine(accountDirectory, "db_storage", "message");
-                if (!Directory.Exists(messageDir)) return;
-                foreach (var dbFile in Directory.GetFiles(messageDir, "*.db", SearchOption.TopDirectoryOnly))
+                foreach (var dbFile in AccountLayout.MessageDatabases(accountDirectory))
                 {
-                    var db = connection.GetDatabase(dbFile);
+                    var db = connection.GetDatabase(dbFile.SourcePath);
+
                     // 逐触发器删除（SQLite 不支持 DROP TRIGGER 子查询）
                     var triggers = SqlcipherInterop.Query(db,
                         "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'anti_revoke_capture_%'");

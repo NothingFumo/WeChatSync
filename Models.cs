@@ -178,6 +178,22 @@ namespace WeChatSync
                 }
             }
 
+            // 每表 rowid 水位随批上送：服务端 DatabaseChangesRequest.watermarks 需要它做幂等推进，
+            // 也用于回执核对（缺失时服务端只能按空列表处理）。
+            var watermarks = new List<IDictionary<string, object>>();
+            if (item.Watermarks != null)
+            {
+                foreach (var watermark in item.Watermarks)
+                {
+                    if (watermark == null) continue;
+                    watermarks.Add(new Dictionary<string, object>
+                    {
+                        { "tableName", watermark.TableName ?? string.Empty },
+                        { "rowId", watermark.RowId }
+                    });
+                }
+            }
+
             // 协议 v2：值带类型（n/i/r/s/b），BLOB 以 base64 无损传输；服务器兼容 v1 标量
             var payload = new Dictionary<string, object>
             {
@@ -192,6 +208,7 @@ namespace WeChatSync
                 { "rowReadError", item.RowReadError ?? string.Empty },
                 { "hasMoreRows", item.HasMoreRows },
                 { "schema", item.SchemaSqls ?? new List<string>() },
+                { "watermarks", watermarks },
                 { "rows", rows }
             };
 

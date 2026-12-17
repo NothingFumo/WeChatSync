@@ -4,7 +4,8 @@ import com.wechatsync.server.OkResponse
 import com.wechatsync.server.api.ClientCommand
 import com.wechatsync.server.api.ClientControlModule
 import com.wechatsync.server.api.ErrorResponse
-import com.wechatsync.server.auth.AdminAuth
+import com.wechatsync.server.auth.AdminSessionModule
+
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.storage.StorageLayout
@@ -42,8 +43,9 @@ import kotlin.io.path.createDirectories
  * - GET /api/web/{wxid}/avatar               头像
  */
 fun Route.webRoutes(
-    auth: AdminAuth,
+    adminSession: AdminSessionModule,
     config: ServerConfig,
+
     layout: StorageLayout,
     controlStore: ClientControlModule,
     replicaStore: ReplicaStore,
@@ -59,8 +61,8 @@ fun Route.webRoutes(
 
     route("/api/web") {
         intercept(ApplicationCallPipeline.Call) {
-            // login/setup/status 免认证
-            val path = context.request.local.uri
+            // login/setup/status 免认证；路径判定剥离 query，避免 ?token= 影响 exempt/账号段解析
+            val path = context.request.local.uri.substringBefore('?')
             val exempt = path.endsWith("/login") || path.endsWith("/setup") || path.endsWith("/status")
             if (!exempt) {
                 // {wxid} 账号白名单:防止路径穿越移出账号沙箱(与同步侧一致)
@@ -70,15 +72,13 @@ fun Route.webRoutes(
                     !com.wechatsync.server.storage.StorageLayout.isValidAccount(wxid)) {
                     context.respond(HttpStatusCode.BadRequest, ErrorResponse("非法账号标识"))
                     finish()
-                } else {
-                    val token = context.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: context.request.cookies["wcs_session"]
-                        ?: context.request.queryParameters["token"]
-                    if (token == null || !auth.validateSession(token)) {
-                        context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未登录"))
-                        finish()
-                    }
+                } else if (!adminSession.isAuthenticated(
+                        context.request.header("Authorization"),
+                        context.request.cookies["wcs_session"],
+                    )
+                ) {
+                    context.respond(HttpStatusCode.Unauthorized, ErrorResponse("未登录"))
+                    finish()
                 }
             }
         }

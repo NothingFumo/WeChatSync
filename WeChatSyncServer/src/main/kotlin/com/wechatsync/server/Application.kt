@@ -6,6 +6,8 @@ import com.wechatsync.server.api.clientRoutes
 import com.wechatsync.server.db.ReplicaStore
 import com.wechatsync.server.web.KeyReader
 import com.wechatsync.server.auth.AdminAuth
+import com.wechatsync.server.auth.AdminSessionModule
+
 import com.wechatsync.server.config.ServerConfig
 import com.wechatsync.server.sync.TooLargeBodyException
 import com.wechatsync.server.sync.syncRoutes
@@ -56,6 +58,8 @@ fun main() {
 fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val log = LoggerFactory.getLogger("WeChatSyncServer")
     val auth = AdminAuth(config)
+    val adminSession = AdminSessionModule(auth)
+
     val layout = StorageLayout(config.dataDir)
     val replicaStore = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
     replicaStore.recoverDirtyFts()
@@ -82,11 +86,8 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         }
     }
 
-    // 登录失败限速:每 IP 连续 5 次失败锁定 5 分钟(内存态,带过期回收)
-    val loginAttempts = java.util.concurrent.ConcurrentHashMap<String, LoginAttempt>()
-    val passwordHashSlots = java.util.concurrent.Semaphore(4)
-
     routing {
+
         get("/api/health") {
             call.respondText("ok")
         }
@@ -94,54 +95,43 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         // ---- 网页端认证 ----
         post("/api/web/login") {
             val ip = call.request.local.remoteHost
-            // 顺带回收超过 10 分钟无活动的限速条目(防 IP 轮换无限增长)
-            if (loginAttempts.size > 1024) {
-                val cutoff = System.currentTimeMillis() - 10 * 60_000L
-                loginAttempts.entries.removeIf { it.value.lastAccess < cutoff }
-            }
-            val attempt = loginAttempts.getOrPut(ip) { LoginAttempt(0, 0L, System.currentTimeMillis()) }
-            if (attempt.lockedUntil > System.currentTimeMillis()) {
-                call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("尝试过于频繁,请稍后再试"))
-                return@post
-            }
             val body = runCatching { call.receive<LoginRequest>() }.getOrNull()
-            // PBKDF2 600k 哈希为 CPU 密集操作:全局并发配额(4),防分布式来源饱和
-            if (!passwordHashSlots.tryAcquire()) {
-                call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("服务繁忙,请稍后再试"))
-                return@post
-            }
-            val verified = try {
-                body != null && auth.verifyCredentials(body.username, body.password)
-            } finally {
-                passwordHashSlots.release()
-            }
-            if (!verified) {
-                attempt.count++
-                if (attempt.count >= 5) {
-                    attempt.lockedUntil = System.currentTimeMillis() + 5 * 60_000L
-                    attempt.count = 0
-                }
+            if (body == null) {
                 call.respond(HttpStatusCode.Unauthorized, ErrorResponse("密码错误"))
                 return@post
             }
-            loginAttempts.remove(ip)
-            val ttl = if (body?.remember == true) {
-                AdminAuth.REMEMBER_SESSION_TTL_SECONDS
-            } else {
-                AdminAuth.DEFAULT_SESSION_TTL_SECONDS
+            when (val outcome = adminSession.login(ip, body.username, body.password, body.remember)) {
+                is AdminSessionModule.LoginOutcome.Success -> {
+                    call.response.headers.append(
+                        "Set-Cookie",
+                        adminSession.cookieHeader(
+                            outcome.token,
+                            outcome.ttlSeconds,
+                            call.request.local.scheme == "https",
+                        ),
+                    )
+                    call.respond(OkResponse(true))
+                }
+                AdminSessionModule.LoginOutcome.RateLimited ->
+                    call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("尝试过于频繁,请稍后再试"))
+                AdminSessionModule.LoginOutcome.Busy ->
+                    call.respond(HttpStatusCode.TooManyRequests, ErrorResponse("服务繁忙,请稍后再试"))
+                AdminSessionModule.LoginOutcome.InvalidCredentials ->
+                    call.respond(HttpStatusCode.Unauthorized, ErrorResponse("密码错误"))
             }
-            appendSessionCookie(call, auth.createSession(ttl), ttl)
-            call.respond(OkResponse(true))
         }
 
         post("/api/web/logout") {
-            appendSessionCookie(call, "", 0)
+            call.response.headers.append(
+                "Set-Cookie",
+                adminSession.clearCookieHeader(call.request.local.scheme == "https"),
+            )
             call.respond(OkResponse(true))
         }
 
         post("/api/web/setup") {
             val body = runCatching { call.receive<SetupRequest>() }.getOrNull()
-            if (body == null || !auth.setupPassword(body.setupToken, body.username, body.password)) {
+            if (body == null || !adminSession.setupPassword(body.setupToken, body.username, body.password)) {
                 call.respond(HttpStatusCode.BadRequest, ErrorResponse("setup token 无效或密码过短"))
                 return@post
             }
@@ -149,14 +139,11 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
         }
 
         get("/api/web/status") {
-            val token = call.request.cookies["wcs_session"]
-                ?: call.request.header("Authorization")?.removePrefix("Bearer ")?.trim()
-            call.respond(
-                StatusResponse(
-                    passwordSet = auth.isPasswordSet,
-                    authenticated = token != null && auth.validateSession(token),
-                )
+            val status = adminSession.status(
+                call.request.header("Authorization"),
+                call.request.cookies["wcs_session"],
             )
+            call.respond(StatusResponse(passwordSet = status.passwordSet, authenticated = status.authenticated))
         }
 
                 // ---- 同步 API(Bearer 保护):手动拦截,行为直白 ----
@@ -175,7 +162,8 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
             syncRoutes(auth, config, layout, replicaStore)
         }
         clientRoutes(config.syncToken, controlStore, layout.dataDir.resolve("deploy"))
-        webRoutes(auth, config, layout, controlStore, replicaStore)
+        webRoutes(adminSession, config, layout, controlStore, replicaStore)
+
 
         // ---- 网页前端(微信原生样式 SPA)----
         staticResources("/static", "static")
@@ -202,18 +190,3 @@ data class StatusResponse(val passwordSet: Boolean, val authenticated: Boolean =
 @Serializable
 data class OkResponse(val ok: Boolean)
 
-/** 写入 HttpOnly 会话 cookie；SameSite=Lax，HTTPS 下附加 Secure。 */
-private fun appendSessionCookie(
-    call: io.ktor.server.application.ApplicationCall,
-    token: String,
-    maxAgeSeconds: Long,
-) {
-    val secure = if (call.request.local.scheme == "https") "; Secure" else ""
-    call.response.headers.append(
-        "Set-Cookie",
-        "wcs_session=$token; Path=/; HttpOnly; SameSite=Lax; Max-Age=$maxAgeSeconds$secure",
-    )
-}
-
-/** 登录失败计数与锁定(按 IP,内存态) */
-data class LoginAttempt(var count: Int, var lockedUntil: Long, var lastAccess: Long)

@@ -91,6 +91,12 @@ namespace WeChatSync
         /// <summary>密钥链运行时重取周期；Weixin 未登录时持续重试。</summary>
         public TimeSpan KeyRefreshInterval { get; set; }
 
+        /// <summary>
+        /// 仅隔离基准/测试用：为 true 时 KeyStore 不读取 Weixin.exe 进程内存、不提取真实密钥。
+        /// 由环境变量 WECHATSYNC_DISABLE_KEY_EXTRACTION=1 打开；生产默认 false。
+        /// </summary>
+        public bool DisableKeyExtraction { get; set; }
+
         public string ClientMachineId { get; set; }
 
         public string CheckpointPath
@@ -163,6 +169,7 @@ namespace WeChatSync
             var rowBatchSize = Environment.GetEnvironmentVariable("WECHATSYNC_DB_ROW_BATCH_SIZE");
             var clientMachineId = Environment.GetEnvironmentVariable("WECHATSYNC_CLIENT_MACHINE_ID");
             var concurrency = Environment.GetEnvironmentVariable("WECHATSYNC_UPLOAD_CONCURRENCY");
+            var disableKeyExtraction = Environment.GetEnvironmentVariable("WECHATSYNC_DISABLE_KEY_EXTRACTION");
 
             if (!string.IsNullOrWhiteSpace(root)) config.RootSearchPath = root;
             if (!string.IsNullOrWhiteSpace(server)) config.ServerBaseUrl = server.TrimEnd('/');
@@ -183,6 +190,12 @@ namespace WeChatSync
                 && parsed <= 64)
             {
                 config.UploadConcurrency = parsed;
+            }
+            if (!string.IsNullOrWhiteSpace(disableKeyExtraction)
+                && (disableKeyExtraction.Trim() == "1"
+                    || string.Equals(disableKeyExtraction.Trim(), "true", StringComparison.OrdinalIgnoreCase)))
+            {
+                config.DisableKeyExtraction = true;
             }
 
             return config;

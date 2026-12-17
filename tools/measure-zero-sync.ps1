@@ -32,6 +32,7 @@ $psi.EnvironmentVariables['WECHATSYNC_STATE_DIR'] = $state
 $psi.EnvironmentVariables['WECHATSYNC_SERVER_URL'] = $ServerUrl
 $psi.EnvironmentVariables['WECHATSYNC_SERVER_TOKEN'] = $Token
 $psi.EnvironmentVariables['WECHATSYNC_WECHAT_ROOT'] = $wxRoot
+$psi.EnvironmentVariables['WECHATSYNC_DISABLE_KEY_EXTRACTION'] = '1'
 if ($Concurrency -gt 0) { $psi.EnvironmentVariables['WECHATSYNC_UPLOAD_CONCURRENCY'] = "$Concurrency" }
 $p = [System.Diagnostics.Process]::Start($psi)
 $prevCpu = $p.TotalProcessorTime

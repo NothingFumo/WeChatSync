@@ -64,6 +64,20 @@ namespace WeChatSync.KeyChain
             var consecutiveFailures = 0;
             while (!token.IsCancellationRequested)
             {
+                // 隔离基准/测试开关：不读取任何 Weixin.exe 进程内存，也不提取真实密钥。
+                if (_config.DisableKeyExtraction)
+                {
+                    try
+                    {
+                        await Task.Delay(Timeout.Infinite, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 // dbKey 生成后不变：已有 key → 只等待失效信号，不周期提取
                 if (HasAllKeys())
                 {

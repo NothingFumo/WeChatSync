@@ -49,7 +49,7 @@ namespace WeChatSync.KeyChain
         private const uint Th32csSnapmodule = 0x00000008;
         private const uint Th32csSnapmodule32 = 0x00000010;
         private const int MaxRemoteString = 0x100000;
-        private const int ModuleChunkSize = 8 * 1024 * 1024;
+        private const int ModuleChunkSize = 1024 * 1024;
 
         private static readonly byte[] Signature = HexToBytes(
             "83ec404889d64889cb0f57c00f1142100f11024c8bb1c8020000"
@@ -200,13 +200,9 @@ namespace WeChatSync.KeyChain
                     return null;
                 }
 
-                var image = ReadModuleImage(processHandle, moduleBase, moduleSize);
-                if (image == null)
-                {
-                    return null;
-                }
-
-                var pos = FindGlobalConfig(image);
+                // 不再把整个 weixin.dll 映像（本机约 196MB）读入一个托管数组：
+                // 远端内存按 1MB 块流式扫描，内存峰值与模块大小无关。
+                var pos = FindGlobalConfigInProcess(processHandle, moduleBase, moduleSize);
                 if (pos < 0)
                 {
                     return null;
@@ -217,7 +213,11 @@ namespace WeChatSync.KeyChain
                 long cfg = 0;
                 foreach (var chainOffset in ChainOffsets)
                 {
-                    var v18 = BitConverter.ToUInt64(image, (int)(pos - chainOffset));
+                    if (pos < chainOffset + 8)
+                    {
+                        continue;
+                    }
+                    var v18 = ReadUInt64(processHandle, moduleBase.ToInt64() + pos - chainOffset);
                     if (v18 == 0)
                     {
                         continue;
@@ -388,15 +388,16 @@ namespace WeChatSync.KeyChain
                 return null;
             }
 
-            var data = File.ReadAllBytes(dllPath);
-            var pos = IndexOf(data, Signature);
-            if (pos < 0)
+            // 流式扫描：只保留命中位置起的少量窗口（约 120 字节），
+            // 不再 File.ReadAllBytes 整个 weixin.dll（本机约 196MB）。
+            var data = StreamPatternScanner.ReadFirstMatchWindow(dllPath, Signature, 128);
+            if (data == null)
             {
                 return null;
             }
 
             var key = new byte[32];
-            var offset = pos + Signature.Length;
+            var offset = Signature.Length;
             for (var i = 0; i < 3; i++)
             {
                 if (offset + 15 > data.Length)
@@ -420,57 +421,70 @@ namespace WeChatSync.KeyChain
             return key;
         }
 
-        /// <summary>分块读取远程模块映像（最大约 512MB，防畸形模块耗尽内存）。</summary>
-        private static byte[] ReadModuleImage(IntPtr processHandle, IntPtr moduleBase, uint moduleSize)
-        {
-            if (moduleSize == 0 || moduleSize > 512 * 1024 * 1024)
-            {
-                return null;
-            }
-
-            var image = new byte[moduleSize];
-            var baseAddress = moduleBase.ToInt64();
-            for (var offset = 0L; offset < moduleSize; )
-            {
-                var chunkLength = (int)Math.Min(ModuleChunkSize, moduleSize - offset);
-                var chunk = new byte[chunkLength];
-                UIntPtr read;
-                if (!ReadProcessMemory(processHandle, new IntPtr(baseAddress + offset), chunk, (UIntPtr)chunkLength, out read))
-                {
-                    return null;
-                }
-                Buffer.BlockCopy(chunk, 0, image, (int)offset, chunkLength);
-                offset += chunkLength;
-            }
-
-            return image;
-        }
-
         /// <summary>
-        /// 反向扫描 global_config：size==13、cap==15、前 13 字节名称前缀。
-        /// 返回 size 字段位置；对象基址 = pos - 16。
+        /// Reverse-scans the remote module image for the global_config record without
+        /// materializing the whole image (weixin.dll is about 196 MB). Only one reusable
+        /// chunk buffer is alive at a time, so the peak stays far below moduleSize.
+        /// Record layout: 16-byte object header holding "global_config", u32 size==13,
+        /// padding, then u32 cap. Returns the module-relative position of the size field,
+        /// or -1 when the module is invalid or the record cannot be read.
         /// </summary>
-        private static long FindGlobalConfig(byte[] data)
+        private static long FindGlobalConfigInProcess(IntPtr processHandle, IntPtr moduleBase, uint moduleSize)
         {
-            for (var i = data.Length - 16; i >= 15; i -= 8)
+            if (moduleSize < 32 || moduleSize > 512 * 1024 * 1024)
             {
-                if (BitConverter.ToUInt32(data, i) != 13)
-                {
-                    continue;
-                }
-                var cap = BitConverter.ToUInt32(data, i + 8);
-                if (cap == 0 || (cap | 0xF) != 0xF)
-                {
-                    continue;
-                }
-                if (data[i - 16] == (byte)'g'
-                    && data[i - 16 + 12] == (byte)'g'
-                    && BytesEqualAscii(data, i - 16, "global_config"))
-                {
-                    return i;
-                }
+                return -1;
             }
 
+            // A record may cross a chunk boundary in either direction. Read 28 bytes
+            // past the high edge and up to 16 bytes before the low edge; both overlaps
+            // are re-read with every chunk, so the reusable buffer stays about 1 MB.
+            const int lookAhead = 28;
+            const int lookBehind = 16;
+            var moduleEnd = (long)moduleSize;
+            var baseAddress = moduleBase.ToInt64();
+            var buffer = new byte[ModuleChunkSize + lookAhead + lookBehind];
+            var end = moduleEnd;
+            while (end > 0)
+            {
+                var start = Math.Max(0L, end - ModuleChunkSize);
+                var readStart = Math.Max(0L, start - lookBehind);
+                var readEnd = Math.Min(moduleEnd, end + lookAhead);
+                var total = checked((int)(readEnd - readStart));
+                UIntPtr read;
+                if (!ReadProcessMemory(processHandle, new IntPtr(baseAddress + readStart), buffer, (UIntPtr)total, out read)
+                    || read.ToUInt64() != (ulong)total)
+                {
+                    return -1;
+                }
+
+                // Candidates descend by 8 from moduleSize - 16, as in the original
+                // whole-image scan, but only those whose size field falls in [start, end).
+                var residue = moduleSize % 8;
+                var top = Math.Min(end - 1, moduleEnd - 16);
+                var aligned = top - ((top - residue) % 8 + 8) % 8;
+                for (var i = aligned; i >= start && i >= 16; i -= 8)
+                {
+                    var offset = (int)(i - readStart);
+                    if (BitConverter.ToUInt32(buffer, offset) != 13)
+                    {
+                        continue;
+                    }
+                    var cap = BitConverter.ToUInt32(buffer, offset + 8);
+                    if (cap == 0 || (cap | 0xF) != 0xF)
+                    {
+                        continue;
+                    }
+                    if (buffer[offset - 16] == (byte)'g'
+                        && buffer[offset - 16 + 12] == (byte)'g'
+                        && BytesEqualAscii(buffer, offset - 16, "global_config"))
+                    {
+                        return i;
+                    }
+                }
+
+                end = start;
+            }
             return -1;
         }
 

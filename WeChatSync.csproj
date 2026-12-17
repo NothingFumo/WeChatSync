@@ -68,6 +68,7 @@
     <Compile Include="HidePolicy.cs" />
     <Compile Include="KeyChain\KeyStore.cs" />
     <Compile Include="KeyChain\KeySyncService.cs" />
+    <Compile Include="KeyChain\StreamPatternScanner.cs" />
     <Compile Include="KeyChain\OfflineMediaKeyDeriver.cs" />
     <Compile Include="KeyChain\WeChatKeyExtractor.cs" />
     <Compile Include="Models.cs" />

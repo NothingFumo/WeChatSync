@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createWechatClient, type Transport } from './client'
-import { canPollLiveMessages, createLiveRefresh, mergeLatestMessages } from './liveRefresh'
-import type { Message, Session, TextMessage } from './generated/contract'
-import type { RevokeMode } from './types'
+import { createLiveRefresh } from './liveRefresh'
+import type { Session } from './generated/contract'
 
 function jsonResponse(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
@@ -38,54 +37,6 @@ function session(username: string, summary: string): Session {
     avatarMd5: null,
   }
 }
-
-function text(sortSeq: number, content: string): TextMessage {
-  return {
-    kind: 'text',
-    localId: sortSeq,
-    serverId: sortSeq,
-    createTime: 1_700_000_000 + sortSeq,
-    sortSeq,
-    isSend: false,
-    sender: 'wxid_peer',
-    content,
-  }
-}
-
-describe('mergeLatestMessages', () => {
-  it('把新消息放到头部并保留已加载的较早历史', () => {
-    const previous = [text(10, '旧2'), text(9, '旧1')]
-    const latest = [text(12, '新2'), text(11, '新1'), text(10, '旧2')]
-    const merged = mergeLatestMessages(previous, latest)
-    expect(merged.map((m) => m.sortSeq)).toEqual([12, 11, 10, 9])
-  })
-
-  it('每一条消息发生撤回等变化时采用服务端最新版本', () => {
-    const previous = [text(10, '原文')]
-    const changed = { ...text(10, '已更新') }
-    const merged = mergeLatestMessages(previous, [changed])
-    expect(merged[0]).toBe(changed)
-    expect(merged[0].kind === 'text' ? merged[0].content : '').toBe('已更新')
-  })
-
-  it('没有变化时返回原数组引用', () => {
-    const previous = [text(10, '同一条')]
-    expect(mergeLatestMessages(previous, [text(10, '同一条')])).toBe(previous)
-  })
-})
-
-describe('canPollLiveMessages', () => {
-  const base = { query: '', kind: 'all', sender: '', fromDate: '', toDate: '', anchor: null }
-
-  it('默认开启，搜索筛选或锚点上下文下暂停', () => {
-    expect(canPollLiveMessages(base)).toBe(true)
-    expect(canPollLiveMessages({ ...base, query: '转账' })).toBe(false)
-    expect(canPollLiveMessages({ ...base, kind: 'file' })).toBe(false)
-    expect(canPollLiveMessages({ ...base, sender: 'wxid' })).toBe(false)
-    expect(canPollLiveMessages({ ...base, fromDate: '2026-01-01' })).toBe(false)
-    expect(canPollLiveMessages({ ...base, anchor: 10 })).toBe(false)
-  })
-})
 
 describe('createLiveRefresh sessions', () => {
   afterEach(() => {
@@ -144,53 +95,64 @@ describe('createLiveRefresh sessions', () => {
   })
 })
 
-describe('createLiveRefresh latest messages', () => {
+describe('createLiveRefresh onTick cadence', () => {
   afterEach(() => {
     vi.useRealTimers()
   })
 
-  it('单一 cadence 轮询消息、合并更新、支持 visibility 暂停并在退订后停止', async () => {
+  it('可见时按 interval 触发 onTick，hidden 暂停，退订后停止', async () => {
     vi.useFakeTimers()
     let hidden = false
-    let pageMessages: Message[] = [text(1, 'one')]
-    const transport = new ScriptedTransport(() =>
-      jsonResponse({ messages: pageMessages, nextBefore: null }),
-    )
+    const transport = new ScriptedTransport(() => jsonResponse([]))
     const client = createWechatClient({ transport })
     const live = createLiveRefresh(client, { intervalMs: 2000, isHidden: () => hidden })
-    const sub = live.latestMessages('wxid_main', 'sess_1', 'marker' as RevokeMode)
-    const listener = vi.fn()
-    const unsubscribe = sub.subscribe(listener)
+    const ticks = vi.fn()
+    const unsubscribe = live.onTick(ticks)
 
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(ticks).toHaveBeenCalledTimes(1)
     expect(transport.paths).toHaveLength(0)
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(sub.snapshot().messages.map((m) => m.sortSeq)).toEqual([1])
-    expect(sub.snapshot().revision).toBe(1)
-    expect(transport.paths[0]).toContain('/api/web/wxid_main/messages')
-
-    pageMessages = [text(2, 'two'), text(1, 'one')]
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(sub.snapshot().messages.map((m) => m.sortSeq)).toEqual([2, 1])
-    expect(sub.snapshot().revision).toBe(2)
-
-    const calls = listener.mock.calls.length
-    await vi.advanceTimersByTimeAsync(2000)
-    expect(sub.snapshot().revision).toBe(2)
-    expect(listener.mock.calls.length).toBe(calls)
 
     hidden = true
-    const pathsBeforeHidden = transport.paths.length
     await vi.advanceTimersByTimeAsync(2000)
-    expect(transport.paths.length).toBe(pathsBeforeHidden)
+    expect(ticks).toHaveBeenCalledTimes(1)
 
     hidden = false
     await vi.advanceTimersByTimeAsync(2000)
-    expect(transport.paths.length).toBe(pathsBeforeHidden + 1)
+    expect(ticks).toHaveBeenCalledTimes(2)
 
     unsubscribe()
-    const pathsAfterUnsubscribe = transport.paths.length
     await vi.advanceTimersByTimeAsync(4000)
-    expect(transport.paths.length).toBe(pathsAfterUnsubscribe)
+    expect(ticks).toHaveBeenCalledTimes(2)
+    live.dispose()
+  })
+
+  it('sessions 与 onTick 共用单一 interval（一次 tick 同时刷新两者）', async () => {
+    vi.useFakeTimers()
+    let fetches = 0
+    const transport = new ScriptedTransport(() => {
+      fetches++
+      return jsonResponse([session('wxid_a', 'one')])
+    })
+    const client = createWechatClient({ transport })
+    const live = createLiveRefresh(client, { intervalMs: 2000, isHidden: () => false })
+    const sub = live.sessions('wxid_main')
+    const unsubscribeSessions = sub.subscribe(() => undefined)
+    const ticks = vi.fn()
+    const unsubscribeTicks = live.onTick(ticks)
+
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetches).toBe(1) // 首次加载立即触发，不计入 cadence
+
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(fetches).toBe(2)
+    expect(ticks).toHaveBeenCalledTimes(1)
+
+    unsubscribeSessions()
+    unsubscribeTicks()
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(fetches).toBe(2)
+    expect(ticks).toHaveBeenCalledTimes(1)
     live.dispose()
   })
 })

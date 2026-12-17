@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Copy, Heart, ImageOff, MapPin, Play, Search } from 'lucide-react'
+import { dateRangeToEpoch } from '@/lib/dateRange'
 import { fmtMomentTime } from '@/lib/format'
+
 import { cn } from '@/lib/utils'
 import { useWechatClient } from '@/lib/clientContext'
 import type { Moment, MomentAuthor, MomentMedia } from '@/lib/generated/contract'
@@ -26,17 +28,17 @@ export function MomentsView({ wxid }: { wxid: string }) {
     if (loadingRef.current) return
     loadingRef.current = true
     try {
-      const from = fromDate ? Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000) : undefined
-      const to = toDate ? Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000) : undefined
+      const { from, to } = dateRangeToEpoch(fromDate, toDate)
       const page = await client.moments(wxid, {
         before: beforeTid ?? undefined,
         limit: 20,
         q,
         author,
         kind,
-        from: from != null && Number.isFinite(from) ? from : undefined,
-        to: to != null && Number.isFinite(to) ? to : undefined,
+        from,
+        to,
       })
+
       if (page.length === 0) {
         setBefore(null)
         return

@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, Download, MessagesSquare, MoreHorizontal, Search } from 'lucide-react'
 import { toPng } from 'html-to-image'
-import { useWechatClient } from '@/lib/clientContext'
-import type { Message, MessagePage, Session } from '@/lib/generated/contract'
-import { canPollLiveMessages, mergeLatestMessages } from '@/lib/liveRefresh'
-import { useLiveLatestMessages } from '@/lib/liveRefreshReact'
+import { useChatFeed } from '@/lib/chatFeedReact'
+import type { Message, Session } from '@/lib/generated/contract'
 import type { RevokeMode } from '@/lib/types'
+import { useIsDesktop } from '@/lib/use-is-desktop'
 import { Lightbox } from '@/components/Lightbox'
 import { Input } from '@/components/ui/input'
 import { MessageRows, type ChatVariant } from '@/features/main/messageRender'
@@ -47,149 +46,50 @@ const REVOKE_LABELS: Array<[RevokeMode, string]> = [
   ['hide', '隐藏撤回'],
 ]
 
-function useIsDesktop(): boolean {
-  const [isDesktop, setIsDesktop] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia('(min-width: 768px)').matches,
-  )
-  useEffect(() => {
-    const media = window.matchMedia('(min-width: 768px)')
-    const onChange = () => setIsDesktop(media.matches)
-    onChange()
-    media.addEventListener('change', onChange)
-    return () => media.removeEventListener('change', onChange)
-  }, [])
-  return isDesktop
-}
-
 export function ChatView({ wxid, session, onBack }: ChatViewProps) {
-  const client = useWechatClient()
   const isDesktop = useIsDesktop()
   const variant: ChatVariant = isDesktop ? 'pc' : 'mobile'
-  const [messages, setMessages] = useState<Message[]>([])
-  const [nextBefore, setNextBefore] = useState<number | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [revokeMode, setRevokeMode] = useState<RevokeMode>('marker')
+  const sessionUsername = session?.username ?? null
+  const feed = useChatFeed(wxid, sessionUsername)
   const [searchInput, setSearchInput] = useState('')
-  const [query, setQuery] = useState('')
-  const [kind, setKind] = useState('all')
-  const [sender, setSender] = useState('')
-  const [fromDate, setFromDate] = useState('')
-  const [toDate, setToDate] = useState('')
-  const [anchor, setAnchor] = useState<number | null>(null)
-  const [hitIndex, setHitIndex] = useState(0)
   const [lightbox, setLightbox] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
   const listRef = useRef<HTMLDivElement>(null)
   const exportRef = useRef<HTMLDivElement>(null)
 
-  const sessionUsername = session?.username ?? null
+  useEffect(() => {
+    setSearchInput('')
+  }, [sessionUsername])
 
-  const fetchPage = useCallback(
-    (before?: number | null): Promise<MessagePage> => {
-      const from = fromDate ? Math.floor(new Date(`${fromDate}T00:00:00`).getTime() / 1000) : undefined
-      const to = toDate ? Math.floor(new Date(`${toDate}T23:59:59`).getTime() / 1000) : undefined
-      return client.messagePage(wxid, {
-        session: sessionUsername ?? '',
-        before: before ?? undefined,
-        limit: 50,
-        revokeMode,
-        q: query || undefined,
-        kind,
-        sender,
-        from: from != null && Number.isFinite(from) ? from : undefined,
-        to: to != null && Number.isFinite(to) ? to : undefined,
-        includeRevoked: query ? revokeMode === 'original' : undefined,
-      })
-    },
-    [client, wxid, sessionUsername, query, kind, sender, fromDate, toDate, revokeMode],
-  )
+  // 首屏/搜索/筛选/锚点重载完成 → 滚到底部（loadOlder 由自身调整滚动保持位置）
+  useEffect(() => {
+    if (feed.replyRevision === 0) return
+    requestAnimationFrame(() => {
+      const el = listRef.current
+      if (el) el.scrollTop = el.scrollHeight
+    })
+  }, [feed.replyRevision])
 
   useEffect(() => {
-    if (!sessionUsername) {
-      setMessages([])
-      setNextBefore(null)
-      return
-    }
-    let cancelled = false
-    setMessages([])
-    setNextBefore(null)
-    setLoading(true)
-    fetchPage(query ? null : anchor)
-      .then((page) => {
-        if (cancelled) return
-        setMessages(page.messages)
-        setNextBefore(page.nextBefore)
-        requestAnimationFrame(() => {
-          const el = listRef.current
-          if (el) el.scrollTop = el.scrollHeight
-        })
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setLoading(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [sessionUsername, fetchPage, anchor, query])
-
-  useEffect(() => {
-    setHitIndex(0)
-  }, [query])
-
-  useEffect(() => {
-    if (!query) return
+    if (!feed.criteria.query) return
     const el = document.querySelector('[data-hit="true"]')
     if (el) (el as HTMLElement).scrollIntoView({ block: 'center' })
-  }, [query, hitIndex])
+  }, [feed.criteria.query, feed.hitIndex])
 
   function openContext(message: Message) {
-    setAnchor(message.sortSeq)
-    setQuery('')
     setSearchInput('')
+    feed.openContext(message.sortSeq)
   }
 
   async function loadOlder() {
-    if (!sessionUsername || loading || nextBefore === null) return
+    if (!sessionUsername || feed.loading || feed.nextBefore === null) return
     const el = listRef.current
     const previousHeight = el?.scrollHeight ?? 0
-    setLoading(true)
-    try {
-      const page = await fetchPage(nextBefore)
-      setMessages((prev) => [...prev, ...page.messages])
-      setNextBefore(page.nextBefore)
-      requestAnimationFrame(() => {
-        if (el) el.scrollTop += el.scrollHeight - previousHeight
-      })
-    } catch {
-      // 静默：滚动重试即可
-    } finally {
-      setLoading(false)
-    }
+    await feed.loadOlder()
+    requestAnimationFrame(() => {
+      if (el) el.scrollTop += el.scrollHeight - previousHeight
+    })
   }
-
-  const livePollingEnabled =
-    !!sessionUsername &&
-    canPollLiveMessages({ query, kind, sender, fromDate, toDate, anchor })
-  const liveMessages = useLiveLatestMessages(
-    wxid,
-    sessionUsername,
-    revokeMode,
-    livePollingEnabled,
-  )
-
-  useEffect(() => {
-    if (!livePollingEnabled || liveMessages.revision === 0) return
-    const el = listRef.current
-    const atBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80
-    setMessages((prev) => mergeLatestMessages(prev, liveMessages.messages))
-    if (atBottom) {
-      requestAnimationFrame(() => {
-        const current = listRef.current
-        if (current) current.scrollTop = current.scrollHeight
-      })
-    }
-  }, [livePollingEnabled, liveMessages.revision, liveMessages.messages])
 
   async function exportImage() {
     if (!session || exporting || !exportRef.current) return
@@ -255,27 +155,27 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') setQuery(searchInput.trim())
+              if (e.key === 'Enter') feed.setQuery(searchInput.trim())
               if (e.key === 'Escape') {
                 setSearchInput('')
-                setQuery('')
+                feed.setQuery('')
               }
             }}
             placeholder="搜索聊天记录，回车确认"
             className="h-8 bg-white pl-8"
           />
         </div>
-        {anchor !== null ? (
+        {feed.anchor !== null ? (
           <button
-            onClick={() => setAnchor(null)}
+            onClick={() => feed.clearAnchor()}
             className="shrink-0 rounded-md border border-wx-border bg-white px-2 py-1 text-[12px] text-wx-link"
           >
             回到最新
           </button>
         ) : null}
         <select
-          value={revokeMode}
-          onChange={(e) => setRevokeMode(e.target.value as RevokeMode)}
+          value={feed.revokeMode}
+          onChange={(e) => feed.setRevokeMode(e.target.value as RevokeMode)}
           className="h-8 rounded-md border border-wx-border bg-white px-2 text-[13px] outline-none"
         >
           {REVOKE_LABELS.map(([value, label]) => (
@@ -286,24 +186,24 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
         </select>
       </div>
 
-      {query ? (
+      {feed.criteria.query ? (
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-wx-border bg-wx-page px-3 py-2 md:bg-[#fafafa]">
-          <span className="text-[12px] text-wx-hint">{messages.length} 条结果</span>
-          {messages.length > 0 ? (
+          <span className="text-[12px] text-wx-hint">{feed.messages.length} 条结果</span>
+          {feed.messages.length > 0 ? (
             <span className="flex items-center gap-0.5 text-[12px] text-wx-hint">
               <button
                 className="px-1 hover:text-wx-text"
-                onClick={() => setHitIndex((i) => Math.max(0, i - 1))}
+                onClick={() => feed.stepHit(-1)}
                 title="上一处"
               >
                 ↑
               </button>
               <span>
-                {hitIndex + 1}/{messages.length}
+                {feed.hitIndex + 1}/{feed.messages.length}
               </span>
               <button
                 className="px-1 hover:text-wx-text"
-                onClick={() => setHitIndex((i) => Math.min(messages.length - 1, i + 1))}
+                onClick={() => feed.stepHit(1)}
                 title="下一处"
               >
                 ↓
@@ -311,8 +211,8 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
             </span>
           ) : null}
           <select
-            value={kind}
-            onChange={(e) => setKind(e.target.value)}
+            value={feed.criteria.kind}
+            onChange={(e) => feed.setFilter('kind', e.target.value)}
             className="h-7 rounded-md border border-wx-border bg-white px-2 text-[12px] outline-none"
           >
             {SEARCH_KINDS.map(([value, label]) => (
@@ -322,33 +222,25 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
             ))}
           </select>
           <Input
-            value={sender}
-            onChange={(e) => setSender(e.target.value)}
+            value={feed.criteria.sender}
+            onChange={(e) => feed.setFilter('sender', e.target.value)}
             placeholder="发送者 wxid"
             className="h-7 w-32 bg-white text-[12px]"
           />
           <input
             type="date"
-            value={fromDate}
-            onChange={(e) => setFromDate(e.target.value)}
+            value={feed.criteria.fromDate}
+            onChange={(e) => feed.setFilter('fromDate', e.target.value)}
             className="h-7 rounded-md border border-wx-border bg-white px-1.5 text-[12px] text-wx-text outline-none"
           />
           <span className="text-[11px] text-wx-hint">至</span>
           <input
             type="date"
-            value={toDate}
-            onChange={(e) => setToDate(e.target.value)}
+            value={feed.criteria.toDate}
+            onChange={(e) => feed.setFilter('toDate', e.target.value)}
             className="h-7 rounded-md border border-wx-border bg-white px-1.5 text-[12px] text-wx-text outline-none"
           />
-          <button
-            onClick={() => {
-              setKind('all')
-              setSender('')
-              setFromDate('')
-              setToDate('')
-            }}
-            className="text-[12px] text-wx-link"
-          >
+          <button onClick={() => feed.clearFilters()} className="text-[12px] text-wx-link">
             清除筛选
           </button>
         </div>
@@ -361,24 +253,24 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
         }}
         className="flex-1 overflow-y-auto px-3 pb-5 pt-2"
       >
-        {!loading && messages.length === 0 ? (
+        {!feed.loading && feed.messages.length === 0 ? (
           <div className="py-16 text-center text-sm text-wx-hint">
-            {query ? '无匹配消息' : '暂无消息'}
+            {feed.criteria.query ? '无匹配消息' : '暂无消息'}
           </div>
         ) : null}
-        {loading && messages.length === 0 ? (
+        {feed.loading && feed.messages.length === 0 ? (
           <div className="py-16 text-center text-sm text-wx-hint">加载中…</div>
         ) : null}
         <MessageRows
-          messages={messages}
+          messages={feed.messages}
           wxid={wxid}
           session={session}
           variant={variant}
-          query={query}
-          highlightIndex={hitIndex}
+          query={feed.criteria.query}
+          highlightIndex={feed.hitIndex}
           interactive
           onImage={setLightbox}
-          onOpenMessage={query ? openContext : undefined}
+          onOpenMessage={feed.criteria.query ? openContext : undefined}
         />
       </div>
 
@@ -392,11 +284,11 @@ export function ChatView({ wxid, session, onBack }: ChatViewProps) {
           </div>
           <div className="px-3 pb-6 pt-2">
             <MessageRows
-              messages={messages}
+              messages={feed.messages}
               wxid={wxid}
               session={session}
               variant="mobile"
-              query={query}
+              query={feed.criteria.query}
               eagerImages
             />
           </div>

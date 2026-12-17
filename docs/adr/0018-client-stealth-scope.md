@@ -1,6 +1,6 @@
 # 客户端隐身边界、中性命名与信任取舍
 
-- **Status**: accepted（范围与取舍已定；实现尚未落盘）
+- **Status**: accepted（范围与取舍已定；实现与实测见文末「实现与实测记录」）
 - **Context**: 团队讨论过在 WeChatSync 客户端中加入 DKOM 脱链、终止前修复、InfinityHook、Process Ghosting / Herpaderping / Doppelgänging 与用户态 `NtQuerySystemInformation` Hook，并要求减少后台占用、部署后使用中性名。当前宿主机为 Windows 10 Pro 10.0.19043，`bcdedit` 显示 `testsigning No`，`Win32_DeviceGuard` 运行中的安全服务为空，且本机没有可用的受信任内核签名证书。
 
 ## Decision
@@ -69,6 +69,17 @@
 ## Consequences
 
 - 本期不含任何 `.sys`、IOCTL 协议、驱动加载或 WDK 构建；`CONTEXT.md` 原有零 UAC 部署描述因 AppInit 写入 `C:\ProgramData` 而改记为“一次性管理员安装 + 登录自启”。
-- 未签名 AppInit DLL 在 19043（Secure Boot 关闭）是否被加载器接受需实测；被拒绝则该分支记为“不支持”，不改变其他结论。
-- 托管 `WcsSyncHost.exe` 从 Ghosted 映像启动的 CLR 加载结果需实测；失败走原生 stager 兜底。
-- 文档与命名落点属于决策记录；代码实现与实测数据待后续提交。
+## 实现与实测记录（2026-12-17，本机 Windows 10 Pro 19043）
+
+### 已落地并通过实测
+
+- **AppInit 注入与过滤**：`Native/AppInit/AppInit.dll` 已构建；本机临时写 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows\AppInit_DLLs=C:\ProgramData\CacheHelper\AppInit.dll`、`LoadAppInit_DLLs=1`，用 `AppInitProbe.exe`（静态导入 user32）经真实 Windows 加载器路径实测：进程模块中 `AppInit.dll` 已注入；`SystemProcessInformation(5)` 与 `SystemExtendedProcessInformation(57)` 均不再包含自身 PID（探针日志 `injected=1 hidden5=1 hidden57=1`）。测后已恢复原注册表值（空/0）并删除 `C:\ProgramData\CacheHelper`。未签名 DLL 在 19043 被加载器接受。
+- **中性命名与启动接入**：部署物统一 `CacheHelper`；`Program.cs` 启动先登记自身 PID 到 `hide.pids`，退出注销；母本先试 Ghosting，失败回退正常启动。
+- **文件镜像降占用**：`WeChatKeyExtractor` 改为分块流式扫描模块与磁盘 DLL，从零同步峰值 WorkingSet 由 459.58 MB 降至 67.06 MB（详见 `docs/baseline/zero-sync-baseline.md`）。
+- **隔离基准开关**：`WECHATSYNC_DISABLE_KEY_EXTRACTION=1` 仅用于基准/测试，使 `KeyStore` 不读 `Weixin.exe` 进程内存、不上传真实密钥；生产默认关闭。
+
+### 未完成 / 受技术限制
+
+- **Process Ghosting 对托管宿主不可用**：`GhostStager.exe` 实测能建立 delete-pending 映像段并以 `NtCreateProcessEx` 创建进程，但 `WcsSyncHost.exe` 是托管 PE（CLR 目录 `rva=0x2000/size=0x48`，`AddressOfEntryPoint=0`），直接 `NtCreateThreadEx` 到入口必然 `0xC0000005`。stager 现于创建内核对象前检查 CLR 目录并拒绝（退出码 4），母本立即回退正常启动；对原生 EXE 目标实测时初始线程同样在 CLR/加载器未初始化时访问冲突（`0xC0000005`），stager 按线程退出检测失败并终止残留进程，避免 WER 对话框。**要让托管宿主真正从 Ghosted 映像运行，需要先让加载器/CLR 初始化新进程（如以 `LdrInitializeThunk` 为起点或完整模拟进程创建），本轮未实现，故“主路径 Ghosting 启动宿主”仍未达成，实际运行走母本正常启动。**
+- **Ghosting 对原生 EXE 也未能稳定运行**：`AppInitTest.exe` 目标曾观测到进程短暂存活后崩溃；没有可交付的可用 Ghosting 启动实现。
+- **降占用优化已实测前后对比**，但未继续调 `UploadConcurrency`/批包阈值进一步压低；真实微信在线同步的完整基线（含行级同步）未测。

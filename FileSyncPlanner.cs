@@ -11,10 +11,8 @@ namespace WeChatSync
     /// </summary>
     public static class FileSyncPlanner
     {
-        /// <summary>规划单个账号目录的全部文件；跳过 checkpoint 已确认的文件；当日优先、历史惰性产出。</summary>
-        public static IEnumerable<UploadItem> PlanAccountFiles(
-            WeChatAccount account,
-            SyncCheckpointStore checkpoint)
+        /// <summary>规划单个账号目录的全部镜像文件；当日优先、历史惰性产出，checkpoint 过滤由 upload module 负责。</summary>
+        public static IEnumerable<UploadItem> PlanAccountFiles(WeChatAccount account)
         {
             var todayStartUtc = DateTime.Today.ToUniversalTime();
             if (account == null || string.IsNullOrEmpty(account.DirectoryPath) || !Directory.Exists(account.DirectoryPath))
@@ -25,21 +23,20 @@ namespace WeChatSync
             // 第一遍只产出当日修改文件，避免把历史 backlog 元数据常驻内存。
             foreach (var file in EnumerateFiles(account.DirectoryPath))
             {
-                var item = TryCreateUploadItem(account, checkpoint, todayStartUtc, file, true);
+                var item = TryCreateUploadItem(account, todayStartUtc, file, true);
                 if (item != null) yield return item;
             }
 
             // 第二遍重新枚举历史文件，按队列水位惰性产出；不保存 14 万条 backlog 路径/对象。
             foreach (var file in EnumerateFiles(account.DirectoryPath))
             {
-                var item = TryCreateUploadItem(account, checkpoint, todayStartUtc, file, false);
+                var item = TryCreateUploadItem(account, todayStartUtc, file, false);
                 if (item != null) yield return item;
             }
         }
 
         private static UploadItem TryCreateUploadItem(
             WeChatAccount account,
-            SyncCheckpointStore checkpoint,
             DateTime todayStartUtc,
             string file,
             bool todayOnly)
@@ -59,13 +56,6 @@ namespace WeChatSync
                 return null;
             }
 
-            // checkpoint 命中（长度与最后修改时间一致）说明已同步，跳过
-            if (checkpoint != null
-                && checkpoint.IsUpToDate(GetCheckpointKey(account.Wxid, relativePath), info.Length, info.LastWriteTimeUtc))
-            {
-                return null;
-            }
-
             var isToday = info.LastWriteTimeUtc >= todayStartUtc;
             if (todayOnly != isToday) return null;
 
@@ -75,24 +65,9 @@ namespace WeChatSync
                 SourcePath = file,
                 RelativePath = relativePath,
                 ContentKind = InferContentKind(relativePath),
+                Length = info.Length,
                 LastWriteUtc = info.LastWriteTimeUtc,
             };
-        }
-
-        /// <summary>上传通道分类:小文件批包 / 中等单体 / 大文件分片。</summary>
-        public enum UploadClass
-        {
-            Batch,
-            Single,
-            Chunked
-        }
-
-        /// <summary>按文件大小选择上传通道。</summary>
-        public static UploadClass ClassifyUpload(long size, long smallThreshold, long chunkThreshold)
-        {
-            if (smallThreshold > 0 && size < smallThreshold) return UploadClass.Batch;
-            if (chunkThreshold > 0 && size > chunkThreshold) return UploadClass.Chunked;
-            return UploadClass.Single;
         }
 
         /// <summary>file | media | key 内容类型推断。</summary>
@@ -110,12 +85,6 @@ namespace WeChatSync
                 return "media";
             }
             return "file";
-        }
-
-        /// <summary>checkpoint 键：账号 + 正斜杠相对路径。</summary>
-        public static string GetCheckpointKey(string accountId, string relativePath)
-        {
-            return accountId + "/" + (relativePath ?? string.Empty).Replace('\\', '/');
         }
 
         /// <summary>

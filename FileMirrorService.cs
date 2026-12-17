@@ -7,40 +7,15 @@ using System.Threading.Tasks;
 namespace WeChatSync
 {
     /// <summary>
-    /// 全量原样镜像服务：账号发现 → FileSystemWatcher 实时事件 + 周期全扫 →
-    /// 上传通道分流（小文件批包 / 中等单体 / 大文件分片）。
+    /// 文件镜像服务：账号发现 → FileSystemWatcher 实时事件 + 周期全扫 →
+    /// 将观察到的镜像文件交给 upload module，并通过其 PendingCount 施加队列水位反压。
     /// 数据库文件（db_storage）不进镜像（行级单通道，见 ADR-0002），
     /// 仅以事件形式通知行级同步服务（DatabaseFileChanged）。
     /// </summary>
     public sealed class FileMirrorService : IDisposable
     {
-        /// <summary>按大小分流:小文件批包、中等单体、大文件分片(单体通道内部再分流)。</summary>
-        private void EnqueueBySize(UploadItem item)
-        {
-            try
-            {
-                var info = new FileInfo(item.SourcePath);
-                if (!info.Exists) return;
-                var cls = FileSyncPlanner.ClassifyUpload(info.Length, _config.SmallFileThreshold, 10L * 1024 * 1024);
-                if (cls == FileSyncPlanner.UploadClass.Batch && _batchQueue != null)
-                {
-                    _batchQueue.Enqueue(item);
-                }
-                else
-                {
-                    _queue.Enqueue(item); // 单体通道内部对 >ChunkThreshold 再走分片
-                }
-            }
-            catch
-            {
-                // 忽略:单文件分流失败不中断扫描
-            }
-        }
-
         private readonly SyncConfig _config;
-        private readonly SyncCheckpointStore _checkpoint;
-        private readonly UploadQueue _queue;
-        private readonly BatchUploadQueue _batchQueue;
+        private readonly UploadModule _upload;
         private readonly AdaptiveThrottle _throttle;
         private readonly List<FileSystemWatcher> _watchers = new List<FileSystemWatcher>();
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
@@ -51,13 +26,10 @@ namespace WeChatSync
         /// <summary>db_storage 文件变更（accountId, 数据库相对路径, 主库绝对路径）。</summary>
         public event Action<string, string, string> DatabaseFileChanged;
 
-        public FileMirrorService(SyncConfig config, SyncCheckpointStore checkpoint, UploadQueue queue,
-            BatchUploadQueue batchQueue = null, AdaptiveThrottle throttle = null)
+        public FileMirrorService(SyncConfig config, UploadModule upload, AdaptiveThrottle throttle = null)
         {
             _config = config;
-            _checkpoint = checkpoint;
-            _queue = queue;
-            _batchQueue = batchQueue;
+            _upload = upload;
             _throttle = throttle;
         }
 
@@ -150,20 +122,16 @@ namespace WeChatSync
                     planned++;
                 }
 
-                var items = FileSyncPlanner.PlanAccountFiles(account, _checkpoint);
+                var items = FileSyncPlanner.PlanAccountFiles(account);
                 var highWater = Math.Max(256, _config.FileQueueHighWaterItems);
                 foreach (var item in items)
                 {
-                    // 队列水位反压：上传消费跟不上时暂停扫描，避免 14 万项堆积与内存峰值
-                    var queued = (_queue == null ? 0 : _queue.PendingCount)
-                               + (_batchQueue == null ? 0 : _batchQueue.PendingCount);
-                    while (queued >= highWater)
+                    // 队列水位反压：upload module 的待处理项达到阈值时暂停扫描，避免大量 backlog 堆积。
+                    while (_upload.PendingCount >= highWater)
                     {
                         Thread.Sleep(20);
-                        queued = (_queue == null ? 0 : _queue.PendingCount)
-                               + (_batchQueue == null ? 0 : _batchQueue.PendingCount);
                     }
-                    EnqueueBySize(item);
+                    _upload.Enqueue(item);
                     planned++;
                 }
 
@@ -289,15 +257,17 @@ namespace WeChatSync
                 }
 
                 var info = new FileInfo(fullPath);
+                if (!info.Exists) return;
                 var item = new UploadItem
                 {
                     AccountId = account.Wxid,
                     SourcePath = fullPath,
                     RelativePath = relativePath,
                     ContentKind = FileSyncPlanner.InferContentKind(relativePath),
+                    Length = info.Length,
                     LastWriteUtc = info.LastWriteTimeUtc,
                 };
-                EnqueueBySize(item);
+                _upload.Enqueue(item);
             }
             catch (Exception)
             {

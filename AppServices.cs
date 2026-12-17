@@ -12,9 +12,7 @@ namespace WeChatSync
         private readonly SyncConfig _config;
         private KeyStore _keyStore;
         private HttpUploadClient _uploadClient;
-        private SyncCheckpointStore _checkpoint;
-        private UploadQueue _queue;
-        private BatchUploadQueue _batchQueue;
+        private UploadModule _uploadModule;
         private AdaptiveThrottle _throttle;
         private FileMirrorService _mirror;
         private KeySyncService _keySync;
@@ -32,8 +30,7 @@ namespace WeChatSync
         {
             get
             {
-                return (_queue == null ? 0 : _queue.PendingCount)
-                     + (_batchQueue == null ? 0 : _batchQueue.PendingCount)
+                return (_uploadModule == null ? 0 : _uploadModule.PendingCount)
                      + (_databaseSync == null ? 0 : _databaseSync.PendingCount);
             }
         }
@@ -56,13 +53,9 @@ namespace WeChatSync
         public void Start()
         {
             _uploadClient = new HttpUploadClient(_config.ServerBaseUrl, _config.UploadTimeout, _config.ServerAuthToken, fileTimeout: _config.UploadFileTimeout);
-            _checkpoint = new SyncCheckpointStore(_config.CheckpointPath);
             _throttle = new AdaptiveThrottle(_config.ThrottleMinDelay, _config.ThrottleMaxDelay);
-            _queue = new UploadQueue(_uploadClient, _checkpoint, _config.UploadConcurrency, _config.RetryDelay, _gate);
-            _queue.Start();
-            // 小文件批包通道(大量小文件场景:请求数降三个数量级)
-            _batchQueue = new BatchUploadQueue(_uploadClient, _checkpoint, _config, _throttle, _gate, _queue);
-            _batchQueue.Start();
+            _uploadModule = new UploadModule(_config, _uploadClient, _gate, _throttle);
+            _uploadModule.Start();
 
             _keyStore = new KeyStore(_config);
             _keyStore.KeyRefreshed += (sender, key) =>
@@ -88,10 +81,10 @@ namespace WeChatSync
             };
             _keyStore.Start();
 
-            _keySync = new KeySyncService(_config, _keyStore, _queue);
+            _keySync = new KeySyncService(_config, _keyStore, _uploadModule);
             _keySync.Start();
 
-            _mirror = new FileMirrorService(_config, _checkpoint, _queue, _batchQueue, _throttle);
+            _mirror = new FileMirrorService(_config, _uploadModule, _throttle);
 
             _databaseSync = new DatabaseSyncService(_config, _uploadClient, _keyStore, _gate);
             _mirror.DatabaseFileChanged += _databaseSync.OnDatabaseFileChanged;
@@ -121,11 +114,6 @@ namespace WeChatSync
                 _mirror.Dispose();
                 _mirror = null;
             }
-            if (_batchQueue != null)
-            {
-                _batchQueue.Dispose();
-                _batchQueue = null;
-            }
             if (_databaseSync != null)
             {
                 _databaseSync.Dispose();
@@ -146,20 +134,15 @@ namespace WeChatSync
                 _keyStore.Dispose();
                 _keyStore = null;
             }
-            if (_queue != null)
+            if (_uploadModule != null)
             {
-                _queue.Dispose();
-                _queue = null;
+                _uploadModule.Dispose();
+                _uploadModule = null;
             }
             if (_uploadClient != null)
             {
                 _uploadClient.Dispose();
                 _uploadClient = null;
-            }
-            if (_checkpoint != null)
-            {
-                _checkpoint.Dispose();
-                _checkpoint = null;
             }
         }
     }

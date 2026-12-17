@@ -8,9 +8,12 @@
 
 | 通道 | 阈值 | 方式 |
 |---|---|---|
-| 批包 | <1MB | 累积 tar(≤64MB / ≤2000 文件 / 空闲 5s),`POST /api/sync/files-batch` |
-| 单体 | 1–10MB | `POST /api/sync/files` 单请求 |
-| 分片 | >10MB | `X-Upload-Id`/`X-Chunk-*`,8MB/片(服务端落片+末片组装) |
+| 批包 | <1MB | 累积 tar(≤8MB / ≤500 文件 / 空闲 5s),`POST /api/sync/files-batch` |
+| 单体 | 1MB–4MB | `POST /api/sync/files` 单请求 |
+| 分片 | >4MB | `X-Upload-Id`/`X-Chunk-*`,2MB/片(服务端落片+末片组装) |
+
+阈值均为 `SyncConfig` 配置项（`SmallFileThreshold`、`ChunkThreshold`、`ChunkSize`、`BatchMaxBytes`、`BatchMaxFiles`、`BatchMaxDelay`）。
+2026-12 调参后采用 4MB/2MB 分片与 8MB/500 批包上限，以同时约束客户端峰值内存与请求数；该数值取代原 10MB/8MB 与 64MB/2000 方案。
 
 - tar 由客户端 `TarPackWriter` 写(极简 ustar),服务端 `TarExtractor` 读(路径白名单、大小上限);
   不用 zip——`.dat`/图片已压缩,压缩收益接近零。

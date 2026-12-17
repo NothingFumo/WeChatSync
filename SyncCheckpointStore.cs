@@ -14,7 +14,7 @@ namespace WeChatSync
     /// 原实现只有"满 100 次"一条路径——同步节奏慢（历史 backlog 每 20 个文件停 200ms）
     /// 时可能几十分钟不落盘，进程被杀就丢掉整段进度，下次启动全量重扫重传。
     /// </summary>
-    public sealed class SyncCheckpointStore : IDisposable
+    internal sealed class SyncCheckpointStore : IDisposable
     {
         private readonly object _syncRoot = new object();
         private readonly string _path;

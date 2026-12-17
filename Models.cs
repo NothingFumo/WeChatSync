@@ -22,7 +22,10 @@ namespace WeChatSync
         public long UploadedLength { get; set; }
         public DateTime UploadedLastWriteUtc { get; set; }
 
-        /// <summary>源文件最后修改时间（UTC），用于当日优先/后台慢速分层。</summary>
+        /// <summary>观察到的源文件长度，用于 upload module 的分级与 checkpoint 跳过判断。</summary>
+        public long Length { get; set; }
+
+        /// <summary>源文件最后修改时间（UTC），用于当日优先/后台慢速分层与 checkpoint 判断。</summary>
         public DateTime LastWriteUtc { get; set; }
     }
 

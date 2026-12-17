@@ -13,14 +13,14 @@ namespace WeChatSync.KeyChain
     {
         private readonly SyncConfig _config;
         private readonly KeyStore _keyStore;
-        private readonly UploadQueue _queue;
+        private readonly UploadModule _upload;
         private bool _subscribed;
 
-        public KeySyncService(SyncConfig config, KeyStore keyStore, UploadQueue queue)
+        public KeySyncService(SyncConfig config, KeyStore keyStore, UploadModule upload)
         {
             _config = config;
             _keyStore = keyStore;
-            _queue = queue;
+            _upload = upload;
         }
 
         public void Start()
@@ -75,9 +75,9 @@ namespace WeChatSync.KeyChain
                 File.WriteAllText(localPath, content.ToString(), Encoding.UTF8);
                 RestrictFileAccess(localPath);
 
-                _queue.Enqueue(new UploadItem
+                _upload.Enqueue(new UploadItem
                 {
-                                        AccountId = key.WxId,
+                    AccountId = key.WxId,
                     SourcePath = localPath,
                     RelativePath = relativePath,
                     ContentKind = "key"

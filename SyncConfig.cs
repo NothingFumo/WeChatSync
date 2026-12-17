@@ -33,6 +33,8 @@ namespace WeChatSync
             ClientMachineId = Environment.MachineName;
             // 批包(大量小文件)与大文件阈值:84% 文件 <100KB,打包上传把请求数降三个数量级
             SmallFileThreshold = 1L * 1024 * 1024;    // <1MB 进批包
+            ChunkThreshold = 4L * 1024 * 1024;        // >4MB 走分片（保留近期内存/请求数折中）
+            ChunkSize = 2 * 1024 * 1024;              // 分片大小 2MB
             BatchMaxBytes = 8L * 1024 * 1024;         // 单包上限 8MB（请求数/内存折中）
             BatchMaxFiles = 500;                      // 单包文件数上限
             BatchMaxDelay = TimeSpan.FromSeconds(5);  // 空闲 5s 即出包
@@ -43,6 +45,12 @@ namespace WeChatSync
 
         /// <summary>小于该大小进批包(tar)上传。</summary>
         public long SmallFileThreshold { get; set; }
+
+        /// <summary>超过该大小走分片上传。</summary>
+        public long ChunkThreshold { get; set; }
+
+        /// <summary>分片大小（字节）。</summary>
+        public int ChunkSize { get; set; }
 
         /// <summary>单包字节上限。</summary>
         public long BatchMaxBytes { get; set; }

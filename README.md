@@ -48,18 +48,18 @@ flowchart LR
 | 文件镜像 | `db_storage/`、`cache/` 之外的全部文件，字节原样 | `POST /api/sync/files`（octet-stream，头 `X-Account` / `X-Path` / `X-Sha256` / `X-Mtime` / `X-Content-Kind`）；小文件批包走 `POST /api/sync/files-batch`（tar） |
 | 行级同步 | `db_storage/**/*.db` 表行 + `message_fts.db` 索引表 | `POST /api/sync/database-changes`（JSON：`schema` + `rows` + `watermarks`） |
 
-上传按大小分级：<1MB 打成 tar 批包、1–10MB 单体请求、>10MB 分片断点续传（`X-Upload-Id`）。
+上传按大小分级：<1MB 打成 tar 批包（≤8MB / ≤500 文件）、1–4MB 单体请求、>4MB 分片断点续传（`X-Upload-Id`，2MB/片）；阈值在 `SyncConfig` 中配置（见 ADR-0005）。
 
 ## 目录结构
 
 ```
 AccountDiscovery.cs      微信账号目录发现
 KeyChain/                内存读取 dbKey / imageXorKey / imageAesKey
-FileMirrorService.cs     文件镜像与 checkpoint
+FileMirrorService.cs     文件镜像扫描与实时 watcher
 FileSyncPlanner.cs       文件同步规划
-RowSync/                 SQLCipher 行级读取、游标、防撤回触发器部署
-UploadClient.cs          三个端点的 HTTP 客户端
-BatchUploadQueue.cs      tar 批包队列
+RowSync/                 行级同步 module、SQLCipher 读取、防撤回触发器部署
+UploadModule.cs          上传分级、批包/分片、checkpoint 与重试
+UploadClient.cs          文件与行级同步端点的窄 HTTP adapter
 AdaptiveThrottle.cs      按微信 CPU 占用自适应节流
 ClientControlService.cs  拉取服务器指令（pause/resume/stop/uninstall/redeploy）
 ClientDeployForm.cs      安装 / 卸载 / 引导

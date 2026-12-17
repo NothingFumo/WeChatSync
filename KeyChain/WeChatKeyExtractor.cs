@@ -194,8 +194,8 @@ namespace WeChatSync.KeyChain
 
             try
             {
-                var keyMaterial = ExtractXorKeyFromDll(dllPath);
-                if (keyMaterial == null)
+                var keyCandidates = ExtractKeyCandidatesFromDll(dllPath);
+                if (keyCandidates.Count == 0)
                 {
                     return null;
                 }
@@ -247,7 +247,7 @@ namespace WeChatSync.KeyChain
 
                 // dbKey：密文槽随版本漂移（0x2B8→0x2F8），多候选逐个验证。
                 // 判据：XOR 结果若恰为 64 位 hex ASCII 文本（派生值文本形式）则跳过。
-                var dbKeyBytes = RecoverDbKey(processHandle, cfg, keyMaterial);
+                var dbKeyBytes = RecoverDbKey(processHandle, cfg, keyCandidates);
                 if (dbKeyBytes == null)
                 {
                     return null;
@@ -275,18 +275,33 @@ namespace WeChatSync.KeyChain
         }
 
         private static readonly int[] ChainOffsets = { 0x130, 0x138 };
-        private static readonly int[] CipherSlotOffsets = { 0x2B8, 0x2F8 };
 
-        /// <summary>按密文槽候选恢复 dbKey；全部候选无效时返回 null。</summary>
-        private static byte[] RecoverDbKey(IntPtr processHandle, long cfg, byte[] keyMaterial)
+        /// <summary>
+        /// 4.1.13+ 的解密函数窗口内有多个 4×movabs(mov rax, imm64) 密钥簇，
+        /// cfg 的密文槽也随之漂移（0x2B8→0x2D8/0x2F8）。每个簇只与它自己
+        /// 前面引用的密文槽配对，不能拿首个特征码处的先前材料和固定槽位硬凑。
+        /// </summary>
+        private sealed class DbKeyCandidate
         {
-            if (keyMaterial == null || keyMaterial.Length != 32)
+            public byte[] KeyMaterial;
+            public int CipherOffset;
+        }
+
+        /// <summary>
+        /// 按密文槽候选恢复 dbKey；全部候选无效时返回 null。
+        /// 判据：32 字节明文若全为小写 hex ASCII，说明解到的是
+        /// imageAesKey 一类派生值的文本形式，跳过并继续下一个候选。
+        /// </summary>
+        private static byte[] RecoverDbKey(IntPtr processHandle, long cfg, List<DbKeyCandidate> candidates)
+        {
+            foreach (var candidate in candidates)
             {
-                return null;
-            }
-            foreach (var cipherOffset in CipherSlotOffsets)
-            {
-                var cipher = ReadSsoBytes(processHandle, cfg + cipherOffset);
+                var keyMaterial = candidate.KeyMaterial;
+                if (keyMaterial == null || keyMaterial.Length != 32)
+                {
+                    continue;
+                }
+                var cipher = ReadSsoBytes(processHandle, cfg + candidate.CipherOffset);
                 if (cipher == null || cipher.Length != 32)
                 {
                     continue;
@@ -378,24 +393,116 @@ namespace WeChatSync.KeyChain
             return results;
         }
 
+        private static readonly byte[] XorCorePattern = HexToBytes("0fb64c0c2030");
+        private const int CandidateWindowBytes = 0x800 + 0x600;
+
         /// <summary>
-        /// 从磁盘 weixin.dll 提取 32 字节 XOR 密钥材料（特征码 + 3 段 movabs 立即数）。
+        /// 从磁盘 weixin.dll 提取 dbKey 解密候选 (key, cipherOffset)。
+        /// 仍只读取首个特征码命中的有限窗口（约 1MB 缓冲 + 4KB 窗口），
+        /// 不整份载入 weixin.dll。4.1.13+ 先在命中后 0x800 字节内枚举
+        /// 4×movabs 簇并配对各自引用的密文槽；窗口内找不到现代簇时回退
+        /// 早期单密钥（特征码后 3 段 movabs 立即数 + 槽 0x2B8）。
         /// </summary>
-        private static byte[] ExtractXorKeyFromDll(string dllPath)
+        private static List<DbKeyCandidate> ExtractKeyCandidatesFromDll(string dllPath)
         {
+            var candidates = new List<DbKeyCandidate>();
             if (string.IsNullOrEmpty(dllPath) || !File.Exists(dllPath))
             {
-                return null;
+                return candidates;
             }
 
-            // 流式扫描：只保留命中位置起的少量窗口（约 120 字节），
-            // 不再 File.ReadAllBytes 整个 weixin.dll（本机约 196MB）。
-            var data = StreamPatternScanner.ReadFirstMatchWindow(dllPath, Signature, 128);
+            var data = StreamPatternScanner.ReadFirstMatchWindow(dllPath, Signature, CandidateWindowBytes);
             if (data == null)
             {
-                return null;
+                return candidates;
             }
 
+            var patternLength = Signature.Length;
+            var end = Math.Min(data.Length, patternLength + 0x800);
+            var position = patternLength;
+            while (position + 60 <= end)
+            {
+                if (data[position] != 0x48 || data[position + 1] != 0xB8)
+                {
+                    position++;
+                    continue;
+                }
+
+                var cursor = position;
+                var key = new byte[32];
+                var valid = true;
+                int[] slots = { 0x20, 0x28, 0x30, 0x38 };
+                for (var i = 0; i < slots.Length; i++)
+                {
+                    if (cursor + 15 > data.Length
+                        || data[cursor] != 0x48 || data[cursor + 1] != 0xB8
+                        || data[cursor + 10] != 0x48 || data[cursor + 11] != 0x89
+                        || data[cursor + 12] != 0x44 || data[cursor + 13] != 0x24
+                        || data[cursor + 14] != slots[i])
+                    {
+                        valid = false;
+                        break;
+                    }
+                    Buffer.BlockCopy(data, cursor + 2, key, i * 8, 8);
+                    cursor += 15;
+                }
+                if (!valid)
+                {
+                    position++;
+                    continue;
+                }
+
+                // 簇前最近的 "4C 8B B1 szOff; ... 48 83 B9 capOff"（size/cap 引用）
+                // 给出该簇使用的 SSO 密文槽：cipherOff = szOff - 0x10。
+                var cipherOffset = -1;
+                var begin = Math.Max(0, position - 0x300);
+                for (var j = begin; j + 12 <= position; j++)
+                {
+                    if (data[j] != 0x4C || data[j + 1] != 0x8B || data[j + 2] != 0xB1)
+                    {
+                        continue;
+                    }
+                    var sizeOffset = BitConverter.ToUInt32(data, j + 3);
+                    for (var k = j + 7; k + 7 <= position && k <= j + 20; k++)
+                    {
+                        if (data[k] != 0x48 || data[k + 1] != 0x83 || data[k + 2] != 0xB9)
+                        {
+                            continue;
+                        }
+                        var capOffset = BitConverter.ToUInt32(data, k + 3);
+                        if (capOffset == sizeOffset + 8)
+                        {
+                            cipherOffset = (int)sizeOffset - 0x10;
+                        }
+                    }
+                    if (cipherOffset >= 0)
+                    {
+                        break;
+                    }
+                }
+
+                // 密钥簇之后 0x500 字节内必须有 XOR 核心循环，排除无关的 movabs 指令。
+                if (cipherOffset >= 0 && IndexOfInRange(data, XorCorePattern, cursor, 0x500) >= 0)
+                {
+                    candidates.Add(new DbKeyCandidate { KeyMaterial = key, CipherOffset = cipherOffset });
+                }
+                position = cursor;
+            }
+
+            if (candidates.Count == 0)
+            {
+                var legacyKey = ExtractLegacyXorKey(data);
+                if (legacyKey != null)
+                {
+                    candidates.Add(new DbKeyCandidate { KeyMaterial = legacyKey, CipherOffset = 0x2B8 });
+                }
+            }
+            return candidates;
+        }
+
+        /// <summary>早期单密钥：特征码后 3 段 movabs 立即数，期间用二次特征校验。</summary>
+        private static byte[] ExtractLegacyXorKey(byte[] data)
+        {
             var key = new byte[32];
             var offset = Signature.Length;
             for (var i = 0; i < 3; i++)
@@ -412,13 +519,25 @@ namespace WeChatSync.KeyChain
                 }
                 offset += 7;
             }
-
             if (offset + 8 > data.Length)
             {
                 return null;
             }
             Buffer.BlockCopy(data, offset, key, 24, 8);
             return key;
+        }
+
+        private static int IndexOfInRange(byte[] haystack, byte[] needle, int start, int maxDistance)
+        {
+            var limit = Math.Min(haystack.Length - needle.Length, start + maxDistance);
+            for (var i = start; i <= limit; i++)
+            {
+                if (BytesEqual(haystack, i, needle))
+                {
+                    return i;
+                }
+            }
+            return -1;
         }
 
         /// <summary>

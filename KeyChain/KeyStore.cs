@@ -64,6 +64,7 @@ namespace WeChatSync.KeyChain
             var consecutiveFailures = 0;
             while (!token.IsCancellationRequested)
             {
+                var missingAfterExtraction = false;
                 // 隔离基准/测试开关：不读取任何 Weixin.exe 进程内存，也不提取真实密钥。
                 if (_config.DisableKeyExtraction)
                 {
@@ -123,6 +124,9 @@ namespace WeChatSync.KeyChain
                             }
                         }
                         consecutiveFailures = 0;
+                        // 只提取到部分已登录账号时（存在未登录账号目录、无 key），
+                        // 不再按 60s 周期反复全量提取/重扫，退避到 5min 降低 CPU 峰值。
+                        missingAfterExtraction = !HasAllKeys();
                     }
                     else
                     {
@@ -135,7 +139,7 @@ namespace WeChatSync.KeyChain
                 }
 
                 // 提取失败（版本不兼容等）立即退避 5min——短间隔全量重试（读 175MB 模块）无意义
-                var interval = consecutiveFailures > 0
+                var interval = consecutiveFailures > 0 || missingAfterExtraction
                     ? TimeSpan.FromMinutes(5)
                     : _config.KeyRefreshInterval;
                 try

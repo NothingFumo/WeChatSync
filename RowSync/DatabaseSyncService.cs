@@ -62,6 +62,13 @@ namespace WeChatSync.RowSync
             _scheduler.Start();
         }
 
+        /// <summary>密钥就绪/账号新增后立即重排当日、对账与（由镜像触发的）backlog。</summary>
+        public void RequestRescan()
+        {
+            RequestSmallTableReconcile();
+            RequestTodaySync();
+        }
+
         private static readonly string[] SmallTableDatabases =
         {
             "db_storage/contact/contact.db",

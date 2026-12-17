@@ -192,10 +192,11 @@ namespace WeChatSync.RowSync
                     continue; // 无稳定游标，先跳过
                 }
 
-                if (todayOnly && (tableSchemaSql == null ||
-                    tableSchemaSql.IndexOf("create_time", StringComparison.OrdinalIgnoreCase) < 0))
+                if (todayOnly && (tableSchemaSql == null || !TableHasColumn(db, tableName, "create_time")))
                 {
-                    // 当日优先只扫描带 create_time 的消息表
+                    // 当日优先只扫描真实含 create_time 列的消息表；仅按 DDL 子串匹配会把
+                    // message_create_time 误判为 create_time（message_resource.db 的
+                    // MessageResourceInfo 等表），执行 WHERE create_time 时报错并让 worker 卡死。
                     continue;
                 }
 
@@ -297,6 +298,17 @@ namespace WeChatSync.RowSync
                 .ToList();
 
             return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows, schemaSqls);
+        }
+
+        private static bool TableHasColumn(IntPtr db, string tableName, string columnName)
+        {
+            var columns = SqlcipherInterop.Query(db, "PRAGMA table_info(" + QuoteIdentifier(tableName) + ")");
+            foreach (var column in columns)
+            {
+                var name = ConvertToString(GetValue(column, "name"));
+                if (string.Equals(name, columnName, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
         }
 
         private static object GetValue(IDictionary<string, object> row, string key)

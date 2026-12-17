@@ -60,6 +60,12 @@ namespace WeChatSync.RowSync
 
         public void Enqueue(DatabaseSyncItem item, bool today)
         {
+            // 无密钥账号（如未登录/未提取到 key）不入队，避免堵塞有密钥账号的 backlog；
+            // 密钥就绪后由 KeyRefreshed 回调触发重扫重新入队。
+            if (item == null || string.IsNullOrWhiteSpace(_keyProvider(item.AccountId)))
+            {
+                return;
+            }
             var key = ItemKey(item);
             lock (_syncRoot)
             {
@@ -105,9 +111,10 @@ namespace WeChatSync.RowSync
                 }
 
                 _gate.Wait(token);
+                var requeue = false;
                 try
                 {
-                    await ProcessItem(reader, item, token).ConfigureAwait(false);
+                    requeue = await ProcessItem(reader, item, token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -124,10 +131,31 @@ namespace WeChatSync.RowSync
                         _known.Remove(ItemKey(item));
                     }
                 }
+                if (requeue && !token.IsCancellationRequested)
+                {
+                    // 启动初期密钥尚未提取完成时不得丢弃行级同步项：延迟后重排，避免
+                    // message_1..6 / contact 等 backlog 在首次全扫时被静默吞掉。
+                    try
+                    {
+                        await _clock.DelayAsync(_config.RetryDelay, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    if (string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _todayPending.Add(item);
+                    }
+                    else
+                    {
+                        _pending.Add(item);
+                    }
+                }
             }
         }
 
-        private async Task ProcessItem(SqlcipherRowReader reader, DatabaseSyncItem item, CancellationToken token)
+        private async Task<bool> ProcessItem(SqlcipherRowReader reader, DatabaseSyncItem item, CancellationToken token)
         {
             var today = string.Equals(item.Mode, "today", StringComparison.OrdinalIgnoreCase);
             var fast = today || string.Equals(item.Mode, "reconcile", StringComparison.OrdinalIgnoreCase);
@@ -139,7 +167,7 @@ namespace WeChatSync.RowSync
                 {
                     item.RowReadStatus = "failed";
                     item.RowReadError = "数据库连接不可用";
-                    return;
+                    return true;
                 }
 
                 DatabaseRowReadResult result;
@@ -166,7 +194,7 @@ namespace WeChatSync.RowSync
                     if (result.Error != null && result.Error.Contains("密钥不可用"))
                     {
                         item.RowReadStatus = "not_configured";
-                        return;
+                        return true;
                     }
                     await DelayRetry(token).ConfigureAwait(false);
                     continue;
@@ -193,10 +221,11 @@ namespace WeChatSync.RowSync
 
                 if (!result.HasMoreRows)
                 {
-                    return;
+                    return false;
                 }
                 await _clock.DelayAsync(fast ? _config.DatabaseTodayDelay : _config.DatabaseBacklogDelay, token).ConfigureAwait(false);
             }
+            return false;
         }
 
         private void DropRowConnection()

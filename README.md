@@ -60,6 +60,7 @@ FileSyncPlanner.cs       文件同步规划
 RowSync/                 行级同步 module、SQLCipher 读取、防撤回触发器部署
 UploadModule.cs          上传分级、批包/分片、checkpoint 与重试
 UploadClient.cs          文件与行级同步端点的窄 HTTP adapter
+WeChatSync.Tests/        客户端 xUnit 接口测试（fake clock / 临时 SQLCipher / in-memory adapter）
 AdaptiveThrottle.cs      按微信 CPU 占用自适应节流
 ClientControlService.cs  拉取服务器指令（pause/resume/stop/uninstall/redeploy）
 ClientDeployForm.cs      安装 / 卸载 / 引导
@@ -77,6 +78,8 @@ tools/                   辅助脚本
 msbuild WeChatSync.sln /p:Configuration=Release /p:Platform=x64
 # 产物: bin\Release\WcsSyncHost.exe（需与 Resources\sqlcipher.dll 同目录）
 # 部署包内由安装脚本落盘改名为 CacheHelper.exe；源码/程序集身份不变
+
+dotnet test WeChatSync.Tests/WeChatSync.Tests.csproj -c Release
 ```
 
 `Resources\sqlcipher.dll` 是微信同源库（SQLite 3.27.2 + SQLCipher 4.1.0），需先放入。

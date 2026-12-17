@@ -120,19 +120,13 @@ static bool InstallHook() {
     return true;
 }
 
-static DWORD WINAPI InstallThread(LPVOID) {
-    InstallHook();
-    return 0;
-}
-
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         if (InterlockedCompareExchange(&g_state.initialized, 1, 0) == 0) {
-            // 在加载器锁外的工作线程中安装 hook，避免在 DllMain 内做 VirtualProtect。
-            HANDLE t = CreateThread(nullptr, 0, InstallThread, nullptr, 0, nullptr);
-            if (t) CloseHandle(t);
-            else InstallHook();
+            // 必须在 DllMain 返回前完成安装：若放到工作线程，新进程（如 tasklist）
+            // 可能在 hook 就绪前完成 NtQuerySystemInformation 枚举而漏过滤。
+            InstallHook();
         }
     }
     return TRUE;

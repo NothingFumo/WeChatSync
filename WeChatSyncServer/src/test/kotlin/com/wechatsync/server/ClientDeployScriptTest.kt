@@ -14,6 +14,11 @@ class ClientDeployScriptTest {
         assertTrue(script.contains("'AppInit.dll'"))
         assertTrue(script.contains("C:\\ProgramData\\CacheHelper\\AppInit.dll"))
         assertTrue(script.contains("LoadAppInit_DLLs"))
+        assertTrue(script.contains("Get-CimInstance Win32_Process"))
+        assertTrue(script.contains("Invoke-CimMethod"))
+        assertTrue(script.contains("'CacheHelper.exe'"))
+        assertTrue(script.contains("Get-FileHash"))
+        assertTrue(script.contains("AppInit-"))
         assertTrue(script.contains("RunAs"))
         assertTrue(script.contains("ch-"))
         // 旧名字仅用于一次性 best-effort 清理，不再用于安装落点或启动

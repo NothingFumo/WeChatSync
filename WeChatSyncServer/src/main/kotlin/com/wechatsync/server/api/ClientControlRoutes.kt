@@ -221,8 +221,12 @@ internal fun buildInstallScript(baseUrl: String, token: String): String {
         append("\$token = '").append(token).append("'").append(nl)
         append("\$dir = Join-Path \$env:LOCALAPPDATA 'CacheHelper'").append(nl)
         append("\$zip = Join-Path \$env:TEMP (\"ch-\" + [guid]::NewGuid().ToString('N') + \".zip\")").append(nl)
-        // best-effort 清理旧品牌部署（不迁移旧 checkpoint，不兼容旧状态）
-        append("Get-Process -Name 'WcsSyncHost','WeChatSync' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue").append(nl)
+        // 升级/重部署前终止已有实例（含 CacheHelper 自身）；用 WMI/CIM 枚举，避免 AppInit 隐藏
+        // 当前进程而对 Get-Process 不可见，导致已有实例杀不掉、新包覆盖失败或单实例退出。
+        append("Get-CimInstance Win32_Process | Where-Object { \$_.Name -in @('WcsSyncHost.exe','WeChatSync.exe','CacheHelper.exe') } | ForEach-Object { Invoke-CimMethod -InputObject \$_ -MethodName Terminate | Out-Null }").append(nl)
+        append("\$hf = 'C:\\ProgramData\\CacheHelper\\hide.pids'").append(nl)
+        append("if (Test-Path -LiteralPath \$hf) { Get-Content -LiteralPath \$hf -ErrorAction SilentlyContinue | Where-Object { \$_ -match '^\\d+\$' } | ForEach-Object { Get-CimInstance -Query ('SELECT * FROM Win32_Process WHERE ProcessId = ' + [int]\$_) | ForEach-Object { Invoke-CimMethod -InputObject \$_ -MethodName Terminate | Out-Null } } }").append(nl)
+        append("Start-Sleep -Milliseconds 500").append(nl)
         append("schtasks /Delete /TN \"WcsSyncHost\" /F >\$null 2>&1").append(nl)
         append("schtasks /Delete /TN \"WcsSyncHostBootstrap\" /F >\$null 2>&1").append(nl)
         append("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"WcsSyncHost\" /f >\$null 2>&1").append(nl)
@@ -237,9 +241,14 @@ internal fun buildInstallScript(baseUrl: String, token: String): String {
         append("\$admin = @'").append(nl)
         append("\$ErrorActionPreference = 'Stop'").append(nl)
         append("New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\CacheHelper' | Out-Null").append(nl)
-        append("Copy-Item -LiteralPath '__DLL__' -Destination 'C:\\ProgramData\\CacheHelper\\AppInit.dll' -Force").append(nl)
+        append("\$src = '__DLL__'").append(nl)
+        // AppInit.dll 可能被 explorer 等进程映射占用：按内容哈希使用新文件名落盘，再切换注册表指向
+        append("\$hash = (Get-FileHash -LiteralPath \$src -Algorithm SHA256).Hash.Substring(0, 8).ToLowerInvariant()").append(nl)
+        append("\$dest = Join-Path 'C:\\ProgramData\\CacheHelper' (\"AppInit-\$hash.dll\")").append(nl)
+        append("if (-not (Test-Path -LiteralPath \$dest)) { Copy-Item -LiteralPath \$src -Destination \$dest -Force }").append(nl)
+        append("Remove-Item -Force -LiteralPath 'C:\\ProgramData\\CacheHelper\\AppInit.dll' -ErrorAction SilentlyContinue").append(nl)
         append("New-Item -ItemType File -Force -Path 'C:\\ProgramData\\CacheHelper\\hide.pids' | Out-Null").append(nl)
-        append("Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows' -Name 'AppInit_DLLs' -Value 'C:\\ProgramData\\CacheHelper\\AppInit.dll'").append(nl)
+        append("Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows' -Name 'AppInit_DLLs' -Value \$dest").append(nl)
         append("Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows' -Name 'LoadAppInit_DLLs' -Value 1 -Type DWord").append(nl)
         append("'@").append(nl)
         append("\$admin = \$admin.Replace('__DLL__', \$dll.Replace(\"'\", \"''\"))").append(nl)

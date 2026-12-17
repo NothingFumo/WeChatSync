@@ -156,6 +156,11 @@ namespace WeChatSync.RowSync
             var schemaSqls = new List<string>();
             var tableWatermarks = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var hasMoreRows = false;
+            // 单批载荷字节预算：避免大字段/大量行把 JSON、UTF-8 副本和工作集同时推到数百 MB
+            var fastMode = todayOnly
+                || string.Equals(item.Mode, "reconcile", StringComparison.OrdinalIgnoreCase);
+            var payloadByteBudget = fastMode ? 2048L * 1024 : 768L * 1024;
+            long payloadBytes = 0;
 
             foreach (var tableRow in tables)
             {
@@ -243,6 +248,7 @@ namespace WeChatSync.RowSync
                     tableRows = tableRows.Take(remaining).ToList();
                 }
 
+                var byteCapHit = false;
                 foreach (var rawRow in tableRows)
                 {
                     long rowId;
@@ -252,10 +258,13 @@ namespace WeChatSync.RowSync
                     }
 
                     var values = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    long rowBytes = 0;
                     foreach (var pair in rawRow)
                     {
                         if (string.Equals(pair.Key, RowIdAlias, StringComparison.OrdinalIgnoreCase)) continue;
-                        values[pair.Key] = NormalizeJsonValue(pair.Value);
+                        var normalized = NormalizeJsonValue(pair.Value);
+                        values[pair.Key] = normalized;
+                        rowBytes += EstimateValueBytes(pair.Key, normalized);
                     }
 
                     rows.Add(new DatabaseSyncedRow
@@ -265,6 +274,7 @@ namespace WeChatSync.RowSync
                         RowId = rowId,
                         Values = values
                     });
+                    payloadBytes += rowBytes;
 
                     if (todayOnly)
                     {
@@ -278,8 +288,20 @@ namespace WeChatSync.RowSync
                             tableWatermarks[tableName] = rowId;
                         }
                     }
+
+                    if (rows.Count > 0 && payloadBytes >= payloadByteBudget)
+                    {
+                        // 至少保留 1 行保证游标推进；剩余行下一批继续
+                        hasMoreRows = true;
+                        byteCapHit = true;
+                        break;
+                    }
                 }
 
+                if (byteCapHit)
+                {
+                    break;
+                }
                 if (rows.Count >= maxRows)
                 {
                     hasMoreRows = true;
@@ -298,6 +320,23 @@ namespace WeChatSync.RowSync
                 .ToList();
 
             return DatabaseRowReadResult.Ok(rows, watermarks, hasMoreRows, schemaSqls);
+        }
+
+        private static long EstimateValueBytes(string name, object value)
+        {
+            long bytes = (name == null ? 0 : name.Length * 2L) + 16;
+            var typed = value as SqlValue;
+            if (typed != null)
+            {
+                var text = typed.Value as string;
+                if (text != null) bytes += text.Length * 2L;
+                else if (typed.Value != null) bytes += 16;
+            }
+            else if (value is string)
+            {
+                bytes += ((string)value).Length * 2L;
+            }
+            return bytes;
         }
 
         private static bool TableHasColumn(IntPtr db, string tableName, string columnName)

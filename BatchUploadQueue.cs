@@ -172,6 +172,7 @@ namespace WeChatSync
             finally
             {
                 try { if (File.Exists(tarPath)) File.Delete(tarPath); } catch { }
+                ProcessMemoryTrimmer.MaybeTrim();
                 _throttle.Pace(token);
             }
 

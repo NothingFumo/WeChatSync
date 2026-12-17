@@ -21,20 +21,20 @@ namespace WeChatSync
             UploadTimeout = TimeSpan.FromSeconds(60);
             UploadFileTimeout = TimeSpan.FromMinutes(10); // 大媒体单请求（视频 GB 级）需宽松超时
             EnableRealtimeWatch = true;
-            DatabaseRowBatchSize = 500;
+            DatabaseRowBatchSize = 100;
             // 历史消息后台慢速同步；当日消息优先通道单独批量/间隔
-            DatabaseBacklogBatchSize = 100;
+            DatabaseBacklogBatchSize = 20;
             DatabaseBacklogDelay = TimeSpan.FromSeconds(2);
             DatabaseTodayDelay = TimeSpan.FromMilliseconds(150);
             FileBacklogDelay = TimeSpan.FromMilliseconds(200);
-            FileQueueHighWaterItems = 4096;
+            FileQueueHighWaterItems = 1024;
             UploadConcurrency = 4;
             KeyRefreshInterval = TimeSpan.FromSeconds(60);
             ClientMachineId = Environment.MachineName;
             // 批包(大量小文件)与大文件阈值:84% 文件 <100KB,打包上传把请求数降三个数量级
             SmallFileThreshold = 1L * 1024 * 1024;    // <1MB 进批包
-            BatchMaxBytes = 16L * 1024 * 1024;        // 单包上限 16MB（降低峰值内存与网络突发）
-            BatchMaxFiles = 1000;                     // 单包文件数上限
+            BatchMaxBytes = 8L * 1024 * 1024;         // 单包上限 8MB（请求数/内存折中）
+            BatchMaxFiles = 500;                      // 单包文件数上限
             BatchMaxDelay = TimeSpan.FromSeconds(5);  // 空闲 5s 即出包
             // 自适应节流区间(静默让位前台):负载高用 MaxDelay,空闲用 MinDelay
             ThrottleMinDelay = TimeSpan.FromMilliseconds(50);

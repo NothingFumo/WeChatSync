@@ -86,7 +86,7 @@ namespace WeChatSync
                 };
                 // 批量落盘：变更累积 100 次或 10s 定时（避免每文件全量重写）
                 _dirtyCount++;
-                if (_dirtyCount >= 100)
+                if (_dirtyCount >= 500)
                 {
                     _dirtyCount = 0;
                     Persist();
@@ -104,8 +104,11 @@ namespace WeChatSync
                     _entries = entries;
                     return;
                 }
-                foreach (var line in File.ReadAllLines(_path))
+                using (var reader = new StreamReader(_path, Encoding.UTF8, true, 8192))
                 {
+                    string line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
                     if (string.IsNullOrEmpty(line)) continue;
                     var parts = line.Split('\t');
                     if (parts.Length != 3) continue;
@@ -116,7 +119,8 @@ namespace WeChatSync
                     {
                         continue;
                     }
-                    entries[parts[2]] = new CheckpointEntry { Length = length, LastWriteUtcTicks = ticks };
+                        entries[parts[2]] = new CheckpointEntry { Length = length, LastWriteUtcTicks = ticks };
+                    }
                 }
             }
             catch
@@ -136,20 +140,20 @@ namespace WeChatSync
                     Directory.CreateDirectory(directory);
                 }
 
-                var builder = new StringBuilder(_entries.Count * 64);
-                foreach (var pair in _entries)
-                {
-                    builder.Append(pair.Value.Length.ToString(CultureInfo.InvariantCulture));
-                    builder.Append('\t');
-                    builder.Append(pair.Value.LastWriteUtcTicks.ToString(CultureInfo.InvariantCulture));
-                    builder.Append('\t');
-                    builder.Append(pair.Key);
-                    builder.Append('\n');
-                }
-
-                // 临时文件 + 原子替换（File.Replace），避免 Delete+Move 非原子窗口丢 checkpoint
+                // 流式写入：不再把 143k 行 checkpoint 拼成 ~20MB 字符串与 UTF-8 副本，消除刷新时的内存尖峰
                 var tempPath = _path + ".tmp";
-                File.WriteAllText(tempPath, builder.ToString());
+                using (var writer = new StreamWriter(tempPath, false, new UTF8Encoding(false), 8192))
+                {
+                    foreach (var pair in _entries)
+                    {
+                        writer.Write(pair.Value.Length.ToString(CultureInfo.InvariantCulture));
+                        writer.Write('\t');
+                        writer.Write(pair.Value.LastWriteUtcTicks.ToString(CultureInfo.InvariantCulture));
+                        writer.Write('\t');
+                        writer.Write(pair.Key);
+                        writer.Write('\n');
+                    }
+                }
                 if (File.Exists(_path))
                 {
                     File.Replace(tempPath, _path, null);

@@ -76,8 +76,10 @@ namespace WeChatSync
             _httpClient.Timeout = MaxTimeout(timeout, fileTimeout);
             _fileTimeout = fileTimeout ?? timeout;
             _rowTimeout = timeout;
-            ChunkThreshold = 10 * 1024 * 1024;   // >10MB 走分片
-            ChunkSize = 8 * 1024 * 1024;         // 8MB/片
+            // 分片阈值/尺寸取 4MB/2MB：4 并发缓冲上限 8MB 且请求数减半，
+            // 每次调用复用同一个分片缓冲，消除逐片 LOH 分配抖动。
+            ChunkThreshold = 4 * 1024 * 1024;
+            ChunkSize = 2 * 1024 * 1024;
             var baseUrl = serverBaseUrl.TrimEnd('/');
             _uploadUri = new Uri(baseUrl + "/api/sync/files");
             _batchUri = new Uri(baseUrl + "/api/sync/files-batch");
@@ -120,6 +122,7 @@ namespace WeChatSync
                 timeoutCts.CancelAfter(_fileTimeout);
                 // 断点续传：先问服务端已落哪些分片，避免中断后整文件重传
                 var received = await QueryReceivedChunksAsync(uploadId, timeoutCts.Token).ConfigureAwait(false);
+                var buffer = new byte[size]; // 每次上传复用一块 1MB 缓冲，避免逐片 new byte[8MB] 堆入 LOH
                 for (var index = 0; index < total; index++)
                 {
                     // 已落分片跳过；但末片始终重发——服务端的组装动作挂在末片上，
@@ -130,7 +133,6 @@ namespace WeChatSync
                     }
                     var offset = (long)index * size;
                     var length = (int)Math.Min(size, file.Length - offset);
-                    var buffer = new byte[length];
                     using (var stream = new FileStream(item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
                         stream.Seek(offset, SeekOrigin.Begin);

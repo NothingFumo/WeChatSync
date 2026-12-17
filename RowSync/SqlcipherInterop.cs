@@ -180,7 +180,8 @@ namespace WeChatSync.RowSync
     }
 
     /// <summary>
-    /// SQLCipher 连接：打开 + 密钥。数据库按路径缓存连接（同一密钥）。
+    /// SQLCipher 连接：打开 + 密钥。每个连接只保留当前一个数据库句柄，切库即关闭已有库；
+    /// 避免 SQLite 原生页缓存随打开过的数据库数量累积到数十 MB。
     /// sqlite3 连接非线程安全：行级 worker 与防撤回部署各自持有独立连接，
     /// 单线程串行访问；多连接并发读同一库由 WAL 保证安全。
     /// </summary>
@@ -225,6 +226,8 @@ namespace WeChatSync.RowSync
             {
                 return db;
             }
+            // 单活句柄：切到新库前关闭已有库，释放其 SQLCipher 原生页缓存/文件句柄
+            CloseAllDatabases();
             IntPtr opened;
             var rc = SqlcipherInterop.sqlite3_open_v2(SqlcipherInterop.ToUtf8Z(path), out opened, SqlcipherInterop.OpenReadWrite, null);
             if (rc != SqlcipherInterop.Ok)
@@ -239,19 +242,14 @@ namespace WeChatSync.RowSync
             }
             // 与微信写库并发时的锁等待上限（防撤回 DDL 与微信写互斥）
             SqlcipherInterop.Execute(opened, "PRAGMA busy_timeout = 5000;");
+            // 页缓存上限 512KB，避免单个库默认 2MB 页缓存之外再叠加临时分配
+            SqlcipherInterop.Execute(opened, "PRAGMA cache_size = -512;");
             _databases[path] = opened;
             return opened;
         }
 
-        private static string NormalizePath(string path)
+        private void CloseAllDatabases()
         {
-            return (path ?? string.Empty).Replace('/', '\\');
-        }
-
-        public void Dispose()
-        {
-            if (_disposed) return;
-            _disposed = true;
             foreach (var db in _databases.Values)
             {
                 try
@@ -263,6 +261,18 @@ namespace WeChatSync.RowSync
                 }
             }
             _databases.Clear();
+        }
+
+        private static string NormalizePath(string path)
+        {
+            return (path ?? string.Empty).Replace('/', '\\');
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            CloseAllDatabases();
         }
 
         private static byte[] HexToBytes(string hex)

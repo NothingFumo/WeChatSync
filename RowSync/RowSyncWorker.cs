@@ -210,6 +210,9 @@ namespace WeChatSync.RowSync
                 var uploaded = await _client.UploadDatabaseChangesAsync(item, token).ConfigureAwait(false);
                 if (!uploaded)
                 {
+                    item.Rows = null;
+                    item.Watermarks = null;
+                    item.SchemaSqls = null;
                     await DelayRetry(token).ConfigureAwait(false);
                     continue;
                 }
@@ -218,6 +221,12 @@ namespace WeChatSync.RowSync
                 {
                     _cursorStore.Advance(watermark.AccountId, watermark.DatabaseRelativePath, watermark.TableName, watermark.RowId);
                 }
+
+                // 批次上传完毕即释放行数据引用，让 GC 回收序列化对象，避免积压到工作集峰值
+                item.Rows = null;
+                item.Watermarks = null;
+                item.SchemaSqls = null;
+                ProcessMemoryTrimmer.MaybeTrim();
 
                 if (!result.HasMoreRows)
                 {

@@ -11,98 +11,72 @@ namespace WeChatSync
     /// </summary>
     public static class FileSyncPlanner
     {
-        private struct BacklogEntry
-        {
-            public string SourcePath;
-            public string RelativePath;
-            public string ContentKind;
-            public long Length;
-            public DateTime LastWriteUtc;
-        }
-
         /// <summary>规划单个账号目录的全部文件；跳过 checkpoint 已确认的文件；当日优先、历史惰性产出。</summary>
         public static IEnumerable<UploadItem> PlanAccountFiles(
             WeChatAccount account,
             SyncCheckpointStore checkpoint)
         {
-            var backlog = new List<BacklogEntry>();
             var todayStartUtc = DateTime.Today.ToUniversalTime();
             if (account == null || string.IsNullOrEmpty(account.DirectoryPath) || !Directory.Exists(account.DirectoryPath))
             {
                 yield break;
             }
 
+            // 第一遍只产出当日修改文件，避免把历史 backlog 元数据常驻内存。
             foreach (var file in EnumerateFiles(account.DirectoryPath))
             {
-                var relativePath = ToForwardSlashes(GetRelativePath(account.DirectoryPath, file));
-                if (string.IsNullOrEmpty(relativePath))
-                {
-                    continue;
-                }
-                if (IsMirrorExcluded(relativePath))
-                {
-                    continue;
-                }
-
-                FileInfo info;
-                try
-                {
-                    info = new FileInfo(file);
-                    if (!info.Exists)
-                    {
-                        continue; // 枚举期间被删除
-                    }
-                }
-                catch
-                {
-                    continue;
-                }
-
-                // checkpoint 命中（长度与最后修改时间一致）说明已同步，跳过
-                if (checkpoint != null
-                    && checkpoint.IsUpToDate(GetCheckpointKey(account.Wxid, relativePath), info.Length, info.LastWriteTimeUtc))
-                {
-                    continue;
-                }
-
-                var contentKind = InferContentKind(relativePath);
-                if (info.LastWriteTimeUtc >= todayStartUtc)
-                {
-                    // 当日修改的文件立即产出，尽快进入上传通道
-                    yield return new UploadItem
-                    {
-                        AccountId = account.Wxid,
-                        SourcePath = file,
-                        RelativePath = relativePath,
-                        ContentKind = contentKind,
-                        LastWriteUtc = info.LastWriteTimeUtc,
-                    };
-                }
-                else
-                {
-                    // 仅保留轻量元数据，UploadItem 到消费时再构造，降低全量扫描峰值内存
-                    backlog.Add(new BacklogEntry
-                    {
-                        SourcePath = file,
-                        RelativePath = relativePath,
-                        ContentKind = contentKind,
-                        Length = info.Length,
-                        LastWriteUtc = info.LastWriteTimeUtc,
-                    });
-                }
+                var item = TryCreateUploadItem(account, checkpoint, todayStartUtc, file, true);
+                if (item != null) yield return item;
             }
 
-            foreach (var entry in backlog)
+            // 第二遍重新枚举历史文件，按队列水位惰性产出；不保存 14 万条 backlog 路径/对象。
+            foreach (var file in EnumerateFiles(account.DirectoryPath))
             {
-                yield return new UploadItem
-                {
-                    AccountId = account.Wxid,
-                    SourcePath = entry.SourcePath,
-                    RelativePath = entry.RelativePath,
-                    ContentKind = entry.ContentKind,
-                    LastWriteUtc = entry.LastWriteUtc,
-                };
+                var item = TryCreateUploadItem(account, checkpoint, todayStartUtc, file, false);
+                if (item != null) yield return item;
             }
+        }
+
+        private static UploadItem TryCreateUploadItem(
+            WeChatAccount account,
+            SyncCheckpointStore checkpoint,
+            DateTime todayStartUtc,
+            string file,
+            bool todayOnly)
+        {
+            var relativePath = ToForwardSlashes(GetRelativePath(account.DirectoryPath, file));
+            if (string.IsNullOrEmpty(relativePath)) return null;
+            if (IsMirrorExcluded(relativePath)) return null;
+
+            FileInfo info;
+            try
+            {
+                info = new FileInfo(file);
+                if (!info.Exists) return null; // 枚举期间被删除
+            }
+            catch
+            {
+                return null;
+            }
+
+            // checkpoint 命中（长度与最后修改时间一致）说明已同步，跳过
+            if (checkpoint != null
+                && checkpoint.IsUpToDate(GetCheckpointKey(account.Wxid, relativePath), info.Length, info.LastWriteTimeUtc))
+            {
+                return null;
+            }
+
+            var isToday = info.LastWriteTimeUtc >= todayStartUtc;
+            if (todayOnly != isToday) return null;
+
+            return new UploadItem
+            {
+                AccountId = account.Wxid,
+                SourcePath = file,
+                RelativePath = relativePath,
+                ContentKind = InferContentKind(relativePath),
+                LastWriteUtc = info.LastWriteTimeUtc,
+            };
         }
 
         /// <summary>上传通道分类:小文件批包 / 中等单体 / 大文件分片。</summary>
@@ -234,8 +208,21 @@ namespace WeChatSync
                 {
                     continue;
                 }
+                var rootFull = Path.GetFullPath(root).TrimEnd('\\', '/');
                 foreach (var subdirectory in subdirectories)
                 {
+                    // 仅排除账号根下的 db_storage/cache；不误伤媒体目录里同名的子目录
+                    var parent = Path.GetDirectoryName(Path.GetFullPath(subdirectory));
+                    if (parent != null
+                        && string.Equals(parent.TrimEnd('\\', '/'), rootFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var leaf = Path.GetFileName(subdirectory);
+                        if (string.Equals(leaf, "db_storage", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(leaf, "cache", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
                     stack.Push(subdirectory);
                 }
             }

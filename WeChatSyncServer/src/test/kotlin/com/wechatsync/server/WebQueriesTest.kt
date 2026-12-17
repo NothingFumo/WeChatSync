@@ -11,7 +11,9 @@ import com.wechatsync.server.web.WebQueries
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+
 
 /** 用加密重建库播种,直接驱动 WebQueries 的查询/解压路径 */
 class WebQueriesTest {
@@ -82,6 +84,90 @@ class WebQueriesTest {
         assertEquals("hello", page.messages[0].content)
         assertTrue(page.messages[0].serverId == 1001L)
     }
+
+    @Test
+    fun moments_filterDateRangeInSql() {
+        val layout = seed()
+        val store = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
+        val q = WebQueries(layout, store)
+        val base = 1788000000L
+        seedMoments(
+            layout,
+            listOf(
+                momentRow(1, base, textXml("最早")),
+                momentRow(2, base + 100, textXml("中间")),
+                momentRow(3, base + 200, textXml("最晚")),
+            ),
+        )
+
+        val hits = q.moments(wxid, before = null, limit = 10, from = base + 100, to = base + 100)
+        assertEquals(1, hits.size)
+        assertEquals("中间", hits[0].text)
+        assertEquals(base + 100, hits[0].createTime)
+    }
+
+    @Test
+    fun moments_kindFilterPagesPastNonMatchingRows() {
+        val layout = seed()
+        val store = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
+        val q = WebQueries(layout, store)
+        val base = 1788000000L
+        val rows = ArrayList<SyncedRow>()
+        // 25 条更新的纯文本动态排在前；limit*5=5 的启发式只会看到前 5 条文本而漏掉图片
+        for (i in 0 until 25) {
+            rows += momentRow(i + 1, base + 100 + i, textXml("文本$i"))
+        }
+        rows += momentRow(26, base, imageXml("图片"))
+        seedMoments(layout, rows)
+
+        val hits = q.moments(wxid, before = null, limit = 1, kind = "image")
+        assertEquals(1, hits.size)
+        assertEquals("图片", hits[0].text)
+        assertEquals("image", hits[0].media.single().kind)
+    }
+
+    @Test
+    fun queryFailure_propagatesInsteadOfEmptyList() {
+        val layout = seed()
+        val badWxid = "wxid_broken"
+        Files.createDirectories(layout.keysDir(badWxid))
+        Files.writeString(layout.keysDir(badWxid).resolve("1.txt"), "dbKey: $key\n")
+        val contactDb = layout.resolveDbTarget(badWxid, "db_storage/contact/contact.db")!!
+        ReplicaDatabase.open(contactDb, key).applyBatch(
+            listOf("CREATE TABLE other (x INTEGER)"),
+            emptyList(),
+        )
+        val store = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
+        val q = WebQueries(layout, store)
+        assertFailsWith<Exception> { q.contacts(badWxid) }
+    }
+
+    private fun seedMoments(layout: StorageLayout, rows: List<SyncedRow>) {
+        val snsDb = layout.resolveDbTarget(wxid, "db_storage/sns/sns.db")!!
+        ReplicaDatabase.open(snsDb, key).applyBatch(
+            listOf("CREATE TABLE \"SnsTimeLine\" (tid INTEGER, user_name TEXT, content TEXT)"),
+            rows,
+        )
+    }
+
+    private fun momentRow(rowId: Int, seconds: Long, content: String): SyncedRow =
+        SyncedRow(
+            "SnsTimeLine",
+            rowId.toLong(),
+            mapOf(
+                "tid" to tidAt(seconds),
+                "user_name" to friend,
+                "content" to content,
+            ),
+        )
+
+    private fun tidAt(seconds: Long): Long = (seconds * 1000L) shl 23
+
+    private fun textXml(text: String): String =
+        "<SnsDataItem><TimelineObject><desc>$text</desc></TimelineObject></SnsDataItem>"
+
+    private fun imageXml(text: String): String =
+        "<SnsDataItem><TimelineObject><desc>$text</desc><media><url token=\"tok\">https://example.com/a.jpg</url></media></TimelineObject></SnsDataItem>"
 
     private fun md5(input: String): String {
         val md = java.security.MessageDigest.getInstance("MD5")

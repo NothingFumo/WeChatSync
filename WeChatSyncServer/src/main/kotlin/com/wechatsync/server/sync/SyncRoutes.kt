@@ -16,9 +16,11 @@ fun Route.syncRoutes(
     config: ServerConfig,
     layout: StorageLayout,
     replicaStore: com.wechatsync.server.db.ReplicaStore,
+    fileLanding: FileLandingModule,
 ) {
-    fileSyncRoutes(config, layout)
-    batchSyncRoutes(config, layout)
+    fileSyncRoutes(layout, fileLanding)
+    batchSyncRoutes(layout, fileLanding)
     databaseSyncRoutes(config, layout, replicaStore)
     keySyncRoutes(config, layout)
 }
+

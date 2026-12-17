@@ -9,8 +9,10 @@ import com.wechatsync.server.auth.AdminAuth
 import com.wechatsync.server.auth.AdminSessionModule
 
 import com.wechatsync.server.config.ServerConfig
+import com.wechatsync.server.sync.FileLandingModule
 import com.wechatsync.server.sync.TooLargeBodyException
 import com.wechatsync.server.sync.syncRoutes
+
 import com.wechatsync.server.storage.StorageLayout
 import com.wechatsync.server.web.webRoutes
 import io.ktor.http.HttpStatusCode
@@ -61,7 +63,10 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
     val adminSession = AdminSessionModule(auth)
 
     val layout = StorageLayout(config.dataDir)
+    val fileLanding = FileLandingModule(layout)
+    fileLanding.startupCleanup()
     val replicaStore = ReplicaStore(layout) { wxid -> KeyReader(layout).latest(wxid)?.dbKey }
+
     replicaStore.recoverDirtyFts()
     val controlStore = ClientControlModule()
     java.nio.file.Files.createDirectories(layout.dataDir.resolve("deploy"))
@@ -159,7 +164,7 @@ fun Application.module(config: ServerConfig = ServerConfig.load()) {
                     finish()
                 }
             }
-            syncRoutes(auth, config, layout, replicaStore)
+            syncRoutes(auth, config, layout, replicaStore, fileLanding)
         }
         clientRoutes(config.syncToken, controlStore, layout.dataDir.resolve("deploy"))
         webRoutes(adminSession, config, layout, controlStore, replicaStore)

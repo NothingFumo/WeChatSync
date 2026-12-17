@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
-using System.Windows.Forms;
 
 namespace WeChatSync
 {
@@ -79,7 +78,12 @@ namespace WeChatSync
                             {
                                 control.Start();
                                 ProcessHardening.InstallGlobalHandlers(config);
-                                Application.Run(); // 无窗口消息泵，保证常驻
+                                // 主线程负责常驻与工作集封顶（不依赖后台线程调度；无 WinForms 依赖）
+                                while (true)
+                                {
+                                    ProcessMemoryTrimmer.MaybeTrim();
+                                    Thread.Sleep(300);
+                                }
                             }
                         }
                         catch (Exception)

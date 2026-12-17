@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -16,6 +17,8 @@ namespace WeChatSync
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr minimum, IntPtr maximum);
 
+        private const long SoftLimitBytes = 75L * 1024 * 1024;
+
         public static void Trim()
         {
             try
@@ -27,34 +30,23 @@ namespace WeChatSync
             }
         }
 
-        /// <summary>每 1 分钟检查一次；仅在队列空闲时压缩工作集。</summary>
-        public static void Start(Func<int> pendingCount, CancellationToken token)
+        /// <summary>工作集超过软上限时强制回收并压缩工作集；用于把任务管理器内存压到 ~100MB。</summary>
+        public static void MaybeTrim(long thresholdBytes = SoftLimitBytes)
         {
-            var thread = new Thread(() =>
+            try
             {
-                while (!token.IsCancellationRequested)
-                {
-                    if (token.WaitHandle.WaitOne(TimeSpan.FromMinutes(1)))
-                    {
-                        return;
-                    }
-                    try
-                    {
-                        if (pendingCount() == 0)
-                        {
-                            Trim();
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-            })
+                var process = Process.GetCurrentProcess();
+                process.Refresh();
+                if (process.WorkingSet64 <= thresholdBytes) return;
+                GC.Collect(2, GCCollectionMode.Forced, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Forced, true);
+                Trim();
+            }
+            catch
             {
-                IsBackground = true,
-                Name = "MemoryTrim",
-            };
-            thread.Start();
+            }
         }
+
     }
 }

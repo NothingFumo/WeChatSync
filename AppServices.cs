@@ -111,7 +111,6 @@ namespace WeChatSync
             };
 
             _mirror.Start();
-            ProcessMemoryTrimmer.Start(() => PendingCount, _lifetime.Token);
         }
 
         public void Dispose()

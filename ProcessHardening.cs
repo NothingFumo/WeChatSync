@@ -92,10 +92,6 @@ namespace WeChatSync
                 TryReportFatal(config, args.ExceptionObject as Exception);
                 Environment.Exit(1);
             };
-            System.Windows.Forms.Application.ThreadException += (sender, args) =>
-            {
-                // UI 线程异常：无 UI，吞掉继续
-            };
             TaskScheduler.UnobservedTaskException += (sender, args) =>
             {
                 args.SetObserved();

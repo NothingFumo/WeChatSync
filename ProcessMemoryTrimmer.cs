@@ -27,14 +27,14 @@ namespace WeChatSync
             }
         }
 
-        /// <summary>每 5 分钟检查一次；仅在队列空闲时压缩工作集。</summary>
+        /// <summary>每 1 分钟检查一次；仅在队列空闲时压缩工作集。</summary>
         public static void Start(Func<int> pendingCount, CancellationToken token)
         {
             var thread = new Thread(() =>
             {
                 while (!token.IsCancellationRequested)
                 {
-                    if (token.WaitHandle.WaitOne(TimeSpan.FromMinutes(5)))
+                    if (token.WaitHandle.WaitOne(TimeSpan.FromMinutes(1)))
                     {
                         return;
                     }

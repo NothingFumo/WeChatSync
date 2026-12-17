@@ -11,18 +11,25 @@ namespace WeChatSync
     /// </summary>
     public static class FileSyncPlanner
     {
-        /// <summary>规划单个账号目录的全部文件；跳过 checkpoint 已确认的文件。</summary>
-        public static List<UploadItem> PlanAccountFiles(
+        private struct BacklogEntry
+        {
+            public string SourcePath;
+            public string RelativePath;
+            public string ContentKind;
+            public long Length;
+            public DateTime LastWriteUtc;
+        }
+
+        /// <summary>规划单个账号目录的全部文件；跳过 checkpoint 已确认的文件；当日优先、历史惰性产出。</summary>
+        public static IEnumerable<UploadItem> PlanAccountFiles(
             WeChatAccount account,
             SyncCheckpointStore checkpoint)
         {
-            var items = new List<UploadItem>();
-            var recent = new List<UploadItem>();
-            var backlog = new List<UploadItem>();
+            var backlog = new List<BacklogEntry>();
             var todayStartUtc = DateTime.Today.ToUniversalTime();
             if (account == null || string.IsNullOrEmpty(account.DirectoryPath) || !Directory.Exists(account.DirectoryPath))
             {
-                return items;
+                yield break;
             }
 
             foreach (var file in EnumerateFiles(account.DirectoryPath))
@@ -58,21 +65,44 @@ namespace WeChatSync
                     continue;
                 }
 
-                var item = new UploadItem
+                var contentKind = InferContentKind(relativePath);
+                if (info.LastWriteTimeUtc >= todayStartUtc)
                 {
-                    AccountId = account.Wxid,
-                    SourcePath = file,
-                    RelativePath = relativePath,
-                    ContentKind = InferContentKind(relativePath),
-                    LastWriteUtc = info.LastWriteTimeUtc,
-                };
-                // 当日修改的文件优先入队；其余历史文件后台慢速
-                (info.LastWriteTimeUtc >= todayStartUtc ? recent : backlog).Add(item);
+                    // 当日修改的文件立即产出，尽快进入上传通道
+                    yield return new UploadItem
+                    {
+                        AccountId = account.Wxid,
+                        SourcePath = file,
+                        RelativePath = relativePath,
+                        ContentKind = contentKind,
+                        LastWriteUtc = info.LastWriteTimeUtc,
+                    };
+                }
+                else
+                {
+                    // 仅保留轻量元数据，UploadItem 到消费时再构造，降低全量扫描峰值内存
+                    backlog.Add(new BacklogEntry
+                    {
+                        SourcePath = file,
+                        RelativePath = relativePath,
+                        ContentKind = contentKind,
+                        Length = info.Length,
+                        LastWriteUtc = info.LastWriteTimeUtc,
+                    });
+                }
             }
 
-            items.AddRange(recent);
-            items.AddRange(backlog);
-            return items;
+            foreach (var entry in backlog)
+            {
+                yield return new UploadItem
+                {
+                    AccountId = account.Wxid,
+                    SourcePath = entry.SourcePath,
+                    RelativePath = entry.RelativePath,
+                    ContentKind = entry.ContentKind,
+                    LastWriteUtc = entry.LastWriteUtc,
+                };
+            }
         }
 
         /// <summary>上传通道分类:小文件批包 / 中等单体 / 大文件分片。</summary>

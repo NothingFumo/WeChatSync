@@ -32,6 +32,9 @@ namespace WeChatSync
                 return written;
             }
 
+            var header = new byte[BlockSize];
+            var buffer = new byte[64 * 1024];
+            var zeroBlock = new byte[BlockSize];
             using (var output = new FileStream(targetTarPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
                 foreach (var pair in files)
@@ -87,7 +90,7 @@ namespace WeChatSync
                         continue;
                     }
 
-                    var header = new byte[BlockSize];
+                    Array.Clear(header, 0, BlockSize);
                     Buffer.BlockCopy(nameBytes, 0, header, 0, nameBytes.Length);
                     if (prefix.Length > 0)
                     {
@@ -114,7 +117,6 @@ namespace WeChatSync
 
                     // 数据 + 512 对齐填充
                     var remaining = info.Length;
-                    var buffer = new byte[64 * 1024];
                     using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                     {
                         while (remaining > 0)
@@ -129,12 +131,13 @@ namespace WeChatSync
                     var pad = (int)((BlockSize - (info.Length % BlockSize)) % BlockSize);
                     if (pad > 0)
                     {
-                        output.Write(new byte[pad], 0, pad);
+                        output.Write(zeroBlock, 0, pad);
                     }
                     written.Add(relativePath);
                 }
 
-                output.Write(new byte[BlockSize * 2], 0, BlockSize * 2); // 结束块
+                output.Write(zeroBlock, 0, BlockSize);
+                output.Write(zeroBlock, 0, BlockSize); // 结束块
             }
 
             return written;

@@ -73,6 +73,12 @@ namespace WeChatSync
             _fullScanRequested.Set();
         }
 
+        /// <summary>请求尽快重扫（密钥就绪后补入此前跳过的数据库 backlog）。</summary>
+        public void RequestRescan()
+        {
+            _fullScanRequested.Set();
+        }
+
         private async Task ScanLoop(CancellationToken token)
         {
             while (!token.IsCancellationRequested)
@@ -133,34 +139,35 @@ namespace WeChatSync
             }
 
             var planned = 0;
-            var todayStartUtc = DateTime.Today.ToUniversalTime();
             foreach (var account in accounts)
             {
                 EnsureWatcher(account);
 
-                var items = FileSyncPlanner.PlanAccountFiles(account, _checkpoint);
-                var backlogCount = 0;
-                foreach (var item in items)
-                {
-                    EnqueueBySize(item);
-                    planned++;
-                    // 当日文件直接入队；历史文件按节奏补传，避免抢占带宽与 CPU
-                    if (item.LastWriteUtc < todayStartUtc)
-                    {
-                        backlogCount++;
-                        if (backlogCount % 20 == 0)
-                        {
-                            Thread.Sleep(_config.FileBacklogDelay);
-                        }
-                    }
-                }
-
-                // 数据库文件不进镜像（排除），但事件仍需通知行级同步
+                // 先通知数据库文件入队行级同步，避免海量文件计划/节流阻塞 backlog 行读取
                 foreach (var dbFile in EnumerateDatabaseFiles(account.DirectoryPath))
                 {
                     NotifyDatabaseChanged(account.Wxid, dbFile.Key, dbFile.Value);
                     planned++;
                 }
+
+                var items = FileSyncPlanner.PlanAccountFiles(account, _checkpoint);
+                var highWater = Math.Max(256, _config.FileQueueHighWaterItems);
+                foreach (var item in items)
+                {
+                    // 队列水位反压：上传消费跟不上时暂停扫描，避免 14 万项堆积与内存峰值
+                    var queued = (_queue == null ? 0 : _queue.PendingCount)
+                               + (_batchQueue == null ? 0 : _batchQueue.PendingCount);
+                    while (queued >= highWater)
+                    {
+                        Thread.Sleep(20);
+                        queued = (_queue == null ? 0 : _queue.PendingCount)
+                               + (_batchQueue == null ? 0 : _batchQueue.PendingCount);
+                    }
+                    EnqueueBySize(item);
+                    planned++;
+                }
+
+                // 数据库通知已提前到文件计划之前
             }
 
         }

@@ -21,22 +21,23 @@ namespace WeChatSync
             UploadTimeout = TimeSpan.FromSeconds(60);
             UploadFileTimeout = TimeSpan.FromMinutes(10); // 大媒体单请求（视频 GB 级）需宽松超时
             EnableRealtimeWatch = true;
-            DatabaseRowBatchSize = 1000;
+            DatabaseRowBatchSize = 500;
             // 历史消息后台慢速同步；当日消息优先通道单独批量/间隔
-            DatabaseBacklogBatchSize = 200;
-            DatabaseBacklogDelay = TimeSpan.FromSeconds(3);
+            DatabaseBacklogBatchSize = 100;
+            DatabaseBacklogDelay = TimeSpan.FromSeconds(2);
             DatabaseTodayDelay = TimeSpan.FromMilliseconds(150);
             FileBacklogDelay = TimeSpan.FromMilliseconds(200);
-            UploadConcurrency = 8;
+            FileQueueHighWaterItems = 4096;
+            UploadConcurrency = 4;
             KeyRefreshInterval = TimeSpan.FromSeconds(60);
             ClientMachineId = Environment.MachineName;
             // 批包(大量小文件)与大文件阈值:84% 文件 <100KB,打包上传把请求数降三个数量级
             SmallFileThreshold = 1L * 1024 * 1024;    // <1MB 进批包
-            BatchMaxBytes = 64L * 1024 * 1024;        // 单包上限 64MB
-            BatchMaxFiles = 2000;                     // 单包文件数上限
+            BatchMaxBytes = 16L * 1024 * 1024;        // 单包上限 16MB（降低峰值内存与网络突发）
+            BatchMaxFiles = 1000;                     // 单包文件数上限
             BatchMaxDelay = TimeSpan.FromSeconds(5);  // 空闲 5s 即出包
             // 自适应节流区间(静默让位前台):负载高用 MaxDelay,空闲用 MinDelay
-            ThrottleMinDelay = TimeSpan.FromMilliseconds(20);
+            ThrottleMinDelay = TimeSpan.FromMilliseconds(50);
             ThrottleMaxDelay = TimeSpan.FromSeconds(3);
         }
 
@@ -82,8 +83,11 @@ namespace WeChatSync
         /// <summary>当日消息优先通道批次之间的等待。</summary>
         public TimeSpan DatabaseTodayDelay { get; set; }
 
-        /// <summary>历史文件补传节奏（每 20 个文件等待一次）。</summary>
+        /// <summary>历史文件补传节奏（保留兼容；扫描改为队列水位反压）。</summary>
         public TimeSpan FileBacklogDelay { get; set; }
+
+        /// <summary>文件扫描入队的水位阈值；超过后暂停扫描等待上传消费，避免队列/内存膨胀。</summary>
+        public int FileQueueHighWaterItems { get; set; }
 
         /// <summary>文件上传并发上限，限制海量小文件上传时的连接数与磁盘压力。</summary>
         public int UploadConcurrency { get; set; }

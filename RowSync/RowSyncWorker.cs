@@ -147,9 +147,15 @@ namespace WeChatSync.RowSync
                 {
                     result = await reader.ReadRowsAsync(item, _cursorStore, batchSize, connection, token).ConfigureAwait(false);
                 }
-                catch (SqlcipherException)
+                catch (SqlcipherException ex)
                 {
                     DropRowConnection();
+                    // 只有确认密钥错误（SQLITE_NOTADB=26）才让密钥失效并重新提取；
+                    // busy/locked/IO 等瞬时错误只丢弃连接、稍后重建重试，否则会把有效密钥缓存删掉并触发每分钟重复全文提取。
+                    if (WeChatLibrary.IsKeyFailure(ex.Code))
+                    {
+                        _keyStore.InvalidateKey(item.AccountId);
+                    }
                     await DelayRetry(token).ConfigureAwait(false);
                     continue;
                 }
@@ -227,10 +233,13 @@ namespace WeChatSync.RowSync
                 _rowConnectionAccount = item.AccountId;
                 return _rowConnection;
             }
-            catch (SqlcipherException)
+            catch (SqlcipherException ex)
             {
                 _rowConnection = null;
-                _keyStore.InvalidateKey(item.AccountId);
+                if (WeChatLibrary.IsKeyFailure(ex.Code))
+                {
+                    _keyStore.InvalidateKey(item.AccountId);
+                }
                 return null;
             }
             catch (Exception)

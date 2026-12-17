@@ -156,10 +156,14 @@ namespace WeChatSync.RowSync
                         "db_storage/contact/contact.db", "contact", "contact", "username", result);
                 }
             }
-            catch (SqlcipherException)
+            catch (SqlcipherException ex)
             {
-                // 打开/解密失败（密钥失效）→ 标记失效触发重新提取
-                _keyStore.InvalidateKey(key.WxId);
+                // 仅密钥无法解密（SQLITE_NOTADB）才标记失效触发重新提取；
+                // 锁等待/IO 等瞬时错误不删除有效密钥缓存，下一轮部署重试即可。
+                if (WeChatLibrary.IsKeyFailure(ex.Code))
+                {
+                    _keyStore.InvalidateKey(key.WxId);
+                }
                 result.Failed++;
             }
             catch (Exception)

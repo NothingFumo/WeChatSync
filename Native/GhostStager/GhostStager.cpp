@@ -182,6 +182,16 @@ static bool GhostLaunch(const wchar_t* target, const wchar_t* args) {
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) { Log(L"bad PE"); return false; }
     auto* nt = (IMAGE_NT_HEADERS*)(image.data() + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) { Log(L"bad NT"); return false; }
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) { Log(L"unsupported machine 0x%04x", nt->FileHeader.Machine); return false; }
+    // 托管 PE 的入口是 CLR 桩且依赖 Ldr/CLR 初始化，直接 NtCreateThreadEx 到入口不可行：
+    // 在分配任何内核对象前明确拒绝，由母本走正常启动，不制造必崩的 Ghosted 进程。
+    const auto& clrDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
+    if (clrDir.VirtualAddress != 0 && clrDir.Size != 0) {
+        Log(L"managed target (CLR dir rva=0x%lx size=0x%lx) unsupported for direct ghost launch; falling back",
+            (unsigned long)clrDir.VirtualAddress, (unsigned long)clrDir.Size);
+        return false;
+    }
+    if (nt->OptionalHeader.AddressOfEntryPoint == 0) { Log(L"target has no native entry point"); return false; }
 
     std::wstring temp = MakeTempPath();
     HANDLE hWrite = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -291,17 +301,30 @@ static bool GhostLaunch(const wchar_t* target, const wchar_t* args) {
     if (!NT_SUCCESS(st)) { Log(L"NtCreateThreadEx failed 0x%08x", st); return false; }
     DWORD exitCode = STILL_ACTIVE;
     bool running = false;
-    if (WaitForSingleObject(hProcess, 5000) == WAIT_OBJECT_0) {
-        GetExitCodeProcess(hProcess, &exitCode);
-        Log(L"ghost process exited early code=0x%08lx", (unsigned long)exitCode);
-    } else {
+    // 以初始线程为准：线程异常退出时进程可能仍被 WER/错误对话框挂住，
+    // 只看进程存活会把崩溃误判为成功，母本提前退出后同步就断了。
+    DWORD wait = WaitForSingleObject(hThread, 5000);
+    if (wait == WAIT_OBJECT_0) {
+        DWORD threadExit = 0;
+        GetExitCodeThread(hThread, &threadExit);
+        Log(L"ghost initial thread exited early code=0x%08lx", (unsigned long)threadExit);
+        if (WaitForSingleObject(hProcess, 300) == WAIT_TIMEOUT) {
+            // 崩溃残留：终止 Ghosted 进程，避免错误对话框与僵尸进程。
+            TerminateProcess(hProcess, 1);
+        }
+        running = false;
+    } else if (wait == WAIT_TIMEOUT && WaitForSingleObject(hProcess, 0) == WAIT_TIMEOUT) {
         Log(L"ghost process pid=%lu running", GetProcessId(hProcess));
         running = true;
+    } else {
+        GetExitCodeProcess(hProcess, &exitCode);
+        Log(L"ghost process exited early code=0x%08lx", (unsigned long)exitCode);
+        running = false;
     }
     CloseHandle(hThread);
     CloseHandle(hProcess);
     CloseHandle(hSection);
-    // 只有 Ghosted 进程在观测窗口内仍存活才算成功；提前退出（含 0xC0000005）一律回退调用方。
+    // 只有 Ghosted 进程及其初始线程在观测窗口内都仍存活才算成功。
     return running;
 }
 
